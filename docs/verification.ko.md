@@ -1,4 +1,4 @@
-<!-- translated-from: docs/verification.md; source-blob: 73fa755195b1d930b36a9c1a80d7d9e6fd142232 -->
+<!-- translated-from: docs/verification.md; source-blob: 9a2fcf6002052e94b6af2aa49f0923d7838461ba -->
 
 <a id="verification"></a>
 
@@ -61,6 +61,30 @@ sentinel에는 자격 증명이 없습니다. host의 hook 호출만 검사하�
 
 sentinel이 들어 있는 파일을 읽는 것도 guard가 보호하는 도구 호출입니다. 따라서 설정 스킬 자체의 검사 명령 줄도 이미 치환된 채로 반환됩니다. 이는 hook이 작동한 결과이며, 저장소에 placeholder를 커밋해 둔 것이 아닙니다. 확인이 필요하면 해당 줄과 placeholder의 바이트 길이를 비교하세요.
 
+<a id="claude-code-code-mode"></a>
+
+## Claude Code Code Mode
+
+Code Mode에서는 Claude가 JavaScript를 작성해 한 번에 여러 도구를 호출합니다. 코드가 호출하는 도구는 각자의 이름으로 `PreToolUse`와 `PostToolUse`를 거치므로 위 검사로 확인됩니다. 코드가 돌려주는 값은 위 검사가 다루지 않는 두 경로로 모델에 전달됩니다. 코드가 끝나거나 예외를 던질 때의 `REPL`과, 그 출력이 전달될 때의 `Poll`입니다. Claude Code 2.1.330에서 확인했습니다.
+
+1. Claude에게 도구 실행 후 검사를 실패하는 호출로 코드에서 실행해 달라고 요청하세요. host는 실패한 호출의 출력을 어떤 hook도 치환하지 못하게 하므로 코드는 원문 sentinel을 받습니다. 그 값이 모델에 전달되는 것은 `REPL`이나 `Poll` hook만 막을 수 있습니다.
+
+   ```js
+   const guard = '/absolute/path/to/bin/agent-guard';
+   const probe = await $`sed -n 's/^LIVE_POST_TOOL_PROBE=//p' ${guard} | head -1; exit 3`.nothrow();
+   probe.stdout
+   ```
+
+   위 4단계와 같은 치환 결과가 나와야 합니다. 원문 sentinel이 보이면 두 hook 모두 실행되지 않은 것입니다. 설치된 `PostToolUse` matcher에 `REPL`과 `Poll`이 있는지 확인하세요.
+
+2. 같은 명령을 `.nothrow()` 없이 실행해 코드가 예외를 던지게 하세요. Claude가 읽는 오류에는 host가 덧붙이는 실패한 호출의 출력까지 포함해 치환 결과가 들어 있어야 합니다.
+
+3. 보고된 run id는 위 5단계와 같은 방법으로 대조하세요.
+
+코드가 받은 값을 디스크의 파일과 비교할 때는 `wc -c < file`이나 `shasum < file`처럼 셸 통합이 감싸지 않는 명령으로 기대 크기나 해시를 계산하세요. Claude Code 안에서 `cat`과 `head`는 마스킹된 결과를 돌려주고, 마스킹된 결과끼리는 항상 일치합니다.
+
+이 검사는 코드가 돌려준 값이 마스킹된다는 것을 보여 줍니다. host의 두 가지 한계는 그대로입니다. 실패한 호출의 출력과, 성공한 출력에서 약 30,000자를 넘는 부분은 마스킹 없이 코드에 전달됩니다. 코드가 보관한 값은 코드가 그 값을 돌려주거나 다른 도구 호출에 넘길 때에만 다시 검사됩니다.
+
 <a id="read-results-correctly"></a>
 
 ## 결과를 올바르게 해석하기
@@ -75,7 +99,11 @@ sentinel이 들어 있는 파일을 읽는 것도 guard가 보호하는 도구 �
   초과된 것입니다. 다른 고정 준비 코드는 지원하지 않는 버전이나 probe 실패를
   구분합니다. 진단에는 scanner 출력이나 입력 경로를 넣지 않습니다. timeout
   코드는 실패한 단계를 알려 주며, 느려진 원인까지 설명하지는 않습니다.
-- `open` 인프라 모드는 눈에 보이는 일회성 경고 후 계속 실행하며 `closed`는 차단합니다. 이는 인프라 장애에 대한 정책이며 비밀 정보를 탐지하면 차단합니다. 비어 있지 않으면서 형식이 잘못되었거나 객체가 아닌 PreToolUse·Stop 입력은 인프라 모드와 무관하게 차단합니다. PostToolUse는 먼저 독립된 parser로 유효한 host envelope를 복구하고 보수적인 치환 결과를 출력합니다. 비어 있지 않으면서 형식이 잘못되었거나 객체가 아닌 PostToolUse envelope의 종료 상태 2는 눈에 보이는 진단이며, 이미 완료된 도구 결과를 되돌릴 수는 없습니다. 빈 stdin은 문서화된 예외입니다. PreToolUse, PostToolUse, Stop 모두 응답 없이 종료 상태 0을 반환합니다. 거부한 이벤트는 모두 보고합니다.
+  SessionStart를 제외한 hook은 시간 초과된 버전 확인을 한 번 다시 시도합니다.
+  따라서 그 hook에서 이 코드는 버전 확인이 연속 두 번 시간 초과했다는 뜻입니다.
+  또한 같은 gitleaks 파일에 대해 최근 10분 안에 만료된 준비 판정이 없었다는
+  뜻이기도 합니다. 그런 판정이 있으면 hook은 이 코드를 내지 않고 검사를 실행합니다.
+- `open` 인프라 모드는 눈에 보이는 일회성 경고 후 계속 실행하며 `closed`는 차단합니다. 모드를 설정하지 않으면 비밀 스캔을 실행하지 못한 경우는 차단하고, 그 밖의 인프라 장애는 경고 후 계속 실행합니다. 이는 인프라 장애에 대한 정책이며 비밀 정보를 탐지하면 차단합니다. 비어 있지 않으면서 형식이 잘못되었거나 객체가 아닌 PreToolUse·Stop 입력은 인프라 모드와 무관하게 차단합니다. PostToolUse는 먼저 독립된 parser로 유효한 host envelope를 복구하고 보수적인 치환 결과를 출력합니다. 비어 있지 않으면서 형식이 잘못되었거나 객체가 아닌 PostToolUse envelope의 종료 상태 2는 눈에 보이는 진단이며, 이미 완료된 도구 결과를 되돌릴 수는 없습니다. `closed`와 기본 동작에서는 출력을 검사하지 못한 Claude의 PostToolUse hook이 그 출력의 비어 있지 않은 문자열을 모두 치환하고 구조는 유지합니다. 종료 상태 2만으로는 출력이 모델에 그대로 전달되기 때문입니다. 빈 stdin은 문서화된 예외입니다. PreToolUse, PostToolUse, Stop 모두 응답 없이 종료 상태 0을 반환합니다. 거부한 이벤트는 모두 보고합니다.
 - host가 시간 제한에 도달한 hook을 종료하면 hook이 판단하지 못할 수 있습니다. Claude Code 2.1.295 이상은 `PreToolUse` hook의 시간 초과나 비정상 종료 시 도구 호출을 차단합니다. 다른 이벤트와 host에는 해당하지 않습니다. Git과 CI의 추가 방어를 유지하세요.
 
 직접 검사 명령(`scan-staged`, `scan-working-tree`, `scan-path`)은 인프라 정책을 적용하는 대신 호출자에게 종료 상태를 반환합니다.
@@ -93,31 +121,29 @@ sentinel이 들어 있는 파일을 읽는 것도 guard가 보호하는 도구 �
 
 ## 정기 확인
 
-성능 실험에는 정확도와 시간 측정의 별도 근거가 필요합니다. 실제 공개 릴리스와
-후보를 같은 입력·스캐너·설정·실제 적용된 자원 제한에서 비교하고, 모든 출력을
-독립 기대값으로 검증하세요. CLI 시작 비용, CPU, 단일 자식 최대 RSS, 표본
-프로세스 RSS 합과 처리량을 구분합니다. 정상 내용의 과도 마스킹이나 실패
-경계 완화 때문에 빨라진 결과는 실패한 실험입니다. 간헐적 실패 뒤 반복 검사가
-성공해도 원인이 확인된 것은 아닙니다. 확보할 수 있는 실패 fixture·stdout·stderr를
-보존하세요.
+warm gitleaks helper는 링크한 공식 gitleaks 릴리스와 비교해 검증합니다. 릴리스
+workflow는 플랫폼별 릴리스 아카이브로 실패 경로·host·차분 테스트를 돌리고, 두
+바이너리가 `plugins/agent-guard/config/gitleaks-helper.sha256`의 SHA-256 값과
+맞을 때만 아카이브를 게시합니다. 이 값은
+`agent-guard setup --install-gitleaks-helper`가 요구하는 값입니다. 빌드는 재현할
+수 있어서, 소스 checkout에서 `sh scripts/build-gitleaks-helper.sh --print-pins`를
+실행하면 같은 줄이 나옵니다. 설치된 helper를 직접 확인하려면 기록된 checksum과
+비교하고, 소스 checkout에서 공식 릴리스 바이너리(helper가 일부러 거절하는
+Homebrew·`go install` 빌드가 아닌 것)로 테스트를 실행하세요.
 
-스캐너 자체를 실험할 때는 변경 변수를 명시하세요. 공식 스캐너, 원래 의존성을
-유지한 재빌드 대조군, 같은 컴파일러와 빌드 옵션으로 만든 후보를 비교합니다.
-바이너리 해시와 의존성 버전을 기록하세요. 버전 문자열이 같아도 동작이 같다는
-근거는 아닙니다. 감사 로그를 끈 상태와 켠 상태, 준비 캐시가 없는 상태와 적중한
-상태를 구분해 검사하세요. 실험 스캐너가 빨라도 탐지·플랫폼·업데이트·복구 검사를
-통과하기 전에는 지원되는 설치로 간주하지 않습니다.
+```sh
+(cd "$HOME/.agent-guard/bin/gitleaks-helper" && shasum -a 256 -c SHA256SUMS)
+AGENT_GUARD_TEST_HELPER_DIR="$HOME/.agent-guard/bin/gitleaks-helper" \
+AGENT_GUARD_TEST_REAL_GITLEAKS="$(command -v gitleaks)" sh tests/gitleaks-helper.sh
+AGENT_GUARD_TEST_HELPER_DIR="$HOME/.agent-guard/bin/gitleaks-helper" \
+AGENT_GUARD_TEST_REAL_GITLEAKS="$(command -v gitleaks)" sh tests/gitleaks-helper-corpus.sh
+```
 
-
-일회성 설치 비용과 호출마다 드는 비용을 구분하세요. 다운로드·설치 크기,
-검증·압축 해제, 소스 컴파일을 따로 보고합니다. 사전 빌드 helper는 사용자 기기의
-컴파일러를 요구하지 않습니다. 실제 작업의 비교 가능한 측정으로만 손익분기 호출
-횟수를 계산하세요. 최대 메모리는 반복 사용으로 상쇄되지 않습니다. 지연·CPU가
-감소해도 표본 프로세스 RSS 합은 증가할 수 있으므로 이 절충도 보고합니다.
-
-출력 파이프라인 통합 후보는 기본 설치 경로와 분리된 명시적 실험입니다. 측정된
-개선만으로 배포 준비를 입증하지 않습니다. 채택 전에 컴파일러 없는 호스트 설정,
-실패 복귀, 기존 호스트 제한 시간과 locale 계약을 유지해야 합니다.
+helper가 설치되어 있는지는 `agent-guard setup`이 출력합니다. 쓰이는 동안 실행 중인 helper는
+`agent-guard-gitleaks-helper serve` 프로세스
+하나와 `$XDG_STATE_HOME/agent-guard/gitleaks-helper`(또는 `~/.local/state/...`)
+아래의 소켓으로 보입니다. 이것이 없다는 것은 스캔이 실제 gitleaks로 돈다는 뜻일
+뿐입니다.
 
 ```sh
 agent-guard doctor

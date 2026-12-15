@@ -7,9 +7,14 @@
   "plugins": [
     {
       "name": "agent-guard",
-      "source": "./plugins/agent-guard",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/JeongJaeSoon/agent-guard.git",
+        "path": "plugins/agent-guard",
+        "ref": "v3.21.1"
+      },
       "description": "Local-by-default, no-telemetry hooks inspect user prompts, supported tool inputs, outputs, and changed files in every enabled Claude Code or Codex session to block or mask secret leaks. Includes opt-in PII filtering and Git/CI backstops.",
-      "version": "3.8.2"
+      "version": "3.21.1"
     }
   ]
 }

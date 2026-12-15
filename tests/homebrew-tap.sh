@@ -69,6 +69,13 @@ zero_sha=$(printf '%064d' 0)
 "$ROOT/scripts/render-homebrew-formula.sh" 3.5.0 "$zero_sha" >"$CASE/old.rb"
 "$ROOT/scripts/render-homebrew-formula.sh" 3.6.0 "$zero_sha" >"$CASE/new.rb"
 "$ROOT/scripts/render-homebrew-formula.sh" 3.7.0 "$zero_sha" >"$CASE/newer.rb"
+# The end-of-support caveat must reach macOS Intel only, not Linux x86_64.
+sed -n '/^  def caveats$/,/^  end$/p' "$CASE/newer.rb" >"$CASE/caveats.rb"
+awk '/on_macos do/ { m = NR } /on_intel do/ { if (m && NR > m) i = 1 }
+  END { exit !i }' "$CASE/caveats.rb" \
+  || fail 'Intel caveat is not nested under on_macos'
+grep -Fq 'Intel Mac (x86_64) support ended after Agent Guard v3.8.2.' "$CASE/caveats.rb" \
+  || fail 'Intel caveat does not name the last supported release'
 
 # reset MAIN_FORMULA: a tap whose main carries MAIN_FORMULA and nothing else.
 reset() {
@@ -122,12 +129,12 @@ if TAP_FAIL_READS=1 publish 3.6.0 "$CASE/new.rb"; then fail 'an unreadable tap c
 [ "$(mutations)" = 0 ] || fail 'an unreadable tap was written to'
 
 wf="$ROOT/.github/workflows/release.yml"
-publish_line=$(grep -n 'name: Tag and publish release' "$wf" | cut -d: -f1)
+publish_line=$(grep -n 'name: Qualify and publish the reviewed tree' "$wf" | cut -d: -f1)
 tap_line=$(grep -n 'name: Open Homebrew tap PR' "$wf" | cut -d: -f1)
 [ -n "$tap_line" ] && [ "$tap_line" -gt "$publish_line" ] \
   || fail 'release workflow does not open the tap PR after publishing'
 sed -n "${tap_line},\$p" "$wf" >"$CASE/step"
-grep -Fq "if: \${{ steps.state.outputs.publish_ready == 'true' && !inputs.dry_run }}" "$CASE/step" \
+grep -Fq "if: \${{ needs.plan.outputs.dry_run != 'true' }}" "$CASE/step" \
   || fail 'tap step is not gated like the publish step'
 grep -Fq 'GH_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}' "$CASE/step" \
   || fail 'tap step does not use the tap token'

@@ -1,7 +1,7 @@
 # Documentation
 
-Start with the user guides. Developer contracts and historical measurements
-have separate homes so that completed investigations do not obscure setup help.
+Start with the user guides. Contributor workflow, test layers and CI partitions
+are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Use and operate Agent Guard
 
@@ -12,33 +12,14 @@ have separate homes so that completed investigations do not obscure setup help.
 | Understand host coverage | [Integrations](integrations.md) |
 | Configure policy and masking | [Configuration](configuration.md) |
 | Deploy or troubleshoot | [Operations](operations.md) |
-
-## Develop and validate
-
-- [Test layers and current contract inventory](development/testing.md)
-- [CI partitions and historical scheduling evidence](development/ci.md)
-- [Core contracts](development/unit-tests.md), [framing](development/unit-framing.md),
-  [deny-path regex](development/deny-path-regex.md), and
-  [status-label classification](development/status-label-tests.md)
-- [Exec framing failure regression](development/exec-framing-boundary.md)
-- [Scoped Bash source observations](development/coverage-core.md)
-- [Rust helper, platform support and fallback](native-redactor.md)
-
-## Measurements
-
-Reproduction instructions for the Rust helper measurements are in
-[bench/native](../bench/native/README.md). Earlier reports, experiment goals and
-raw measurement runs were removed from the tree; they remain in Git history and
-in the release tags (for example `v3.7.1`). Release archives use the packaged
-helper with shell fallback; source-only plugins require an explicit prebuilt
-override.
+| Speed up scans with the warm gitleaks helper | [Warm gitleaks helper](gitleaks-helper.md) (English) |
 
 ## Keeping this directory useful
 
 Update the relevant guide instead of creating one document per PR. Do not
 commit generated reports, raw measurement output, goal or plan notes: write them
 to the ignored `bench/local/` directory, a release asset or a CI artifact.
-Git history retains earlier discussion.
 
-Standalone releases contain the user guides above. This index and the developer
-notes are repository documentation.
+Standalone releases contain the user guides in the table above except the warm
+gitleaks helper guide, which the installation guide links on GitHub. This index and CONTRIBUTING.md
+are repository documentation.

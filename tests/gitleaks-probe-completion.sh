@@ -7,6 +7,11 @@ CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-probe-completion.XXXXXX")
 trap 'rm -rf "$CASE"' 0
 mkdir -p "$CASE/plugin/bin" "$CASE/scanner"
 cp -R "$ROOT/plugins/agent-guard/config" "$CASE/plugin/"
+probe_source=${PROBE_COMPLETION_SOURCE:-$ROOT/plugins/agent-guard/bin/agent-guard}
+cp "$probe_source" "$CASE/plugin/bin/agent-guard"
+chmod +x "$CASE/plugin/bin/agent-guard"
+cp -R "$(dirname -- "$probe_source")/lib" "$CASE/plugin/bin/lib"
+# probe_gitleaks is in the gitleaks module.
 awk '
   /  wait "\$AG_GITLEAKS_PROBE_PID" 2>\/dev\/null$/ { waiting = 1 }
   { print }
@@ -16,8 +21,7 @@ awk '
     count++
   }
   END { if (count != 1) exit 1 }
-' "${PROBE_COMPLETION_SOURCE:-$ROOT/plugins/agent-guard/bin/agent-guard}" >"$CASE/plugin/bin/agent-guard"
-chmod +x "$CASE/plugin/bin/agent-guard"
+' "$(dirname -- "$probe_source")/lib/gitleaks.sh" >"$CASE/plugin/bin/lib/gitleaks.sh"
 cat >"$CASE/scanner/gitleaks" <<'SCANNER'
 #!/bin/sh
 case "${1:-}" in
@@ -31,6 +35,10 @@ esac
 exit 9
 SCANNER
 chmod +x "$CASE/scanner/gitleaks"
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE/home" AG_TEST_CLI="$CASE/plugin/bin/agent-guard" AG_TEST_HOME_ROOT="$CASE"
+mkdir -p "$HOME"
 pass=0
 fail=0
 for mode in ready failed slow; do
@@ -38,7 +46,7 @@ for mode in ready failed slow; do
   env AGENT_GUARD_LOG_MODE=off AGENT_GUARD_RELEASE_CHECK=off \
     AGENT_GUARD_GITLEAKS_BIN="$CASE/scanner/gitleaks" \
     PROBE_COMPLETION_MODE="$mode" \
-    "$CASE/plugin/bin/agent-guard" check >"$CASE/out" 2>"$CASE/err" || status=$?
+    "$ROOT/tests/helpers/agent-guard-personal" check >"$CASE/out" 2>"$CASE/err" || status=$?
   valid=0
   case "$mode" in
     ready)

@@ -12,31 +12,81 @@ struct Spec {
 }
 
 fn protected(key: Option<&str>, text: &str) -> bool {
-    matches!(key, Some("type" | "media_type" | "mimeType" | "encoding"))
-        && matches!(
+    matches!(
+        key,
+        Some("type" | "media_type" | "mimeType" | "mediaType" | "encoding" | "mode" | "cell_type")
+    ) && matches!(
+        text,
+        "text"
+            | "image"
+            | "document"
+            | "search_result"
+            | "browser_state"
+            | "tool_reference"
+            | "tool_use"
+            | "tool_result"
+            | "thinking"
+            | "redacted_thinking"
+            | "base64"
+            | "url"
+            | "file"
+            | "content"
+            | "pdf"
+            | "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "application/pdf"
+            | "text/plain"
+            | "notebook"
+            | "parts"
+            | "file_unchanged"
+            | "create"
+            | "update"
+            | "files_with_matches"
+            | "count"
+            | "code"
+            | "markdown"
+    )
+}
+
+enum Step<'a> {
+    Key(&'a str),
+    Index,
+}
+
+// Words Claude Code checks only at the paths its output schemas give them,
+// as JQ_SHAPE_SAFE_WALK host_enum_word reads them.
+fn host_enum_word(path: &[Step], text: &str) -> bool {
+    use Step::{Index, Key};
+    match path {
+        [Key("stoppedBy")] => matches!(text, "user" | "refusal"),
+        [Key("neverRan")] => matches!(text, "person" | "other"),
+        [Key("status")] => matches!(text, "inline" | "forked"),
+        [Key("gitDiff"), Key("status")] => matches!(text, "modified" | "added"),
+        [Key("provenance"), Index, Key("authority")] => matches!(
             text,
-            "text"
-                | "image"
-                | "document"
-                | "search_result"
-                | "browser_state"
-                | "tool_reference"
-                | "tool_use"
-                | "tool_result"
-                | "thinking"
-                | "redacted_thinking"
-                | "base64"
-                | "url"
-                | "file"
-                | "content"
-                | "pdf"
-                | "image/png"
-                | "image/jpeg"
-                | "image/gif"
-                | "image/webp"
-                | "application/pdf"
-                | "text/plain"
-        )
+            "human-principal" | "human-other" | "peer-agent" | "world-event"
+        ),
+        [Key("gitOperation"), Key(_), Key("kind")] => {
+            matches!(text, "committed" | "amended" | "cherry-picked")
+        }
+        [Key("gitOperation"), Key(_), Key("action")] => matches!(
+            text,
+            "merged"
+                | "rebased"
+                | "created"
+                | "edited"
+                | "commented"
+                | "closed"
+                | "reopened"
+                | "ready"
+                | "draft"
+                | "auto-merge-enabled"
+                | "auto-merge-disabled"
+        ),
+        _ => false,
+    }
 }
 
 fn string_work(value: &Value) -> usize {
@@ -65,19 +115,33 @@ fn replace_context(text: &str, spec: &Spec) -> String {
     out
 }
 
-fn walk(value: &mut Value, key: Option<&str>, specs: &[Spec], whole: bool) {
+fn walk<'a>(value: &'a mut Value, path: &mut Vec<Step<'a>>, specs: &[Spec], whole: bool) {
     match value {
         Value::Object(o) => {
             for (k, v) in o.iter_mut() {
-                walk(v, Some(k), specs, whole);
+                path.push(Step::Key(k));
+                walk(v, path, specs, whole);
+                path.pop();
             }
         }
         Value::Array(a) => {
             for v in a {
-                walk(v, None, specs, whole);
+                path.push(Step::Index);
+                walk(v, path, specs, whole);
+                path.pop();
             }
         }
-        Value::String(s) if !s.is_empty() && !protected(key, s) => {
+        Value::String(s)
+            if !s.is_empty()
+                && !protected(
+                    match path.last() {
+                        Some(Step::Key(k)) => Some(k),
+                        _ => None,
+                    },
+                    s,
+                )
+                && !host_enum_word(path, s) =>
+        {
             if whole {
                 *s = MASK.to_owned();
                 return;
@@ -134,7 +198,7 @@ fn redact(mut request: Value) -> Result<Value, ()> {
             std::cmp::Reverse(s.order),
         )
     });
-    walk(&mut response, None, &specs, whole);
+    walk(&mut response, &mut Vec::new(), &specs, whole);
     Ok(response)
 }
 
@@ -182,65 +246,13 @@ fn supported_input(input: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-// Experimental transport only: the shell still owns all detector and policy
-// decisions. Match jq's value traversal, join, and RS/US escaping byte for byte.
-fn prepare_leaves(value: &Value, leaves: &mut Vec<String>) {
-    match value {
-        Value::String(s) => leaves.push(s.clone()),
-        Value::Array(a) => {
-            for v in a {
-                prepare_leaves(v, leaves);
-            }
-        }
-        Value::Object(o) => {
-            for v in o.values() {
-                prepare_leaves(v, leaves);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn prepare(value: &Value, plain_path: &str, frame_path: &str) -> Result<(), ()> {
-    let mut leaves = Vec::new();
-    prepare_leaves(value, &mut leaves);
-    let plain = leaves.join("\n");
-    let mut framed = Vec::new();
-    for leaf in leaves {
-        for byte in leaf.bytes() {
-            if byte == 30 || byte == 31 {
-                framed.push(31);
-            }
-            framed.push(byte);
-        }
-        framed.extend_from_slice(b"\x1e\n");
-    }
-    // Destinations belong to the caller's private staging directory. Publish
-    // the completion record only after both complete writes succeed. A caller
-    // must overwrite both stages on failure; never consume a successful prefix.
-    for (path, bytes) in [(plain_path, plain.as_bytes()), (frame_path, &framed)] {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|_| ())?
-            .write_all(bytes)
-            .map_err(|_| ())?;
-    }
-    io::stdout()
-        .lock()
-        .write_all(b"prepared-v1\n")
-        .map_err(|_| ())
-}
-
 fn run() -> Result<(), ()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         println!("agent-guard-redact 0.1.0 protocol=1");
         return Ok(());
     }
-    let preparing = args.len() == 3 && args[0] == "prepare-v1";
-    if args != ["redact-v1"] && !preparing {
+    if args != ["redact-v1"] {
         return Err(());
     }
     let mut input = Vec::new();
@@ -252,9 +264,6 @@ fn run() -> Result<(), ()> {
     let request = values.next().ok_or(())?.map_err(|_| ())?;
     if values.next().is_some() {
         return Err(());
-    }
-    if preparing {
-        return prepare(&request, &args[1], &args[2]);
     }
     let output = redact(request)?;
     // Serialize completely before publishing. Errors never include input data.

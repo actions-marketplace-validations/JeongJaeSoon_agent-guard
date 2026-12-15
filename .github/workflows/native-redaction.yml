@@ -1,22 +1,19 @@
 name: Experimental native redactor
+# No main push run: the pull request already ran these contracts on the tree
+# it merges, and a release PR runs the macOS developer tools job; Native
+# platform artifacts builds and compares the macOS hook core on every main
+# push.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'native/**'
-      - 'bench/native/**'
-      - 'scripts/devtools.sh'
-      - 'plugins/agent-guard/bin/agent-guard'
-      - 'tests/**'
-      - 'plugins/agent-guard/config/**'
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/native-redaction.yml'
   pull_request:
     paths:
       - 'native/**'
       - 'bench/native/**'
       - 'scripts/devtools.sh'
+      - 'scripts/build-hook-core.sh'
+      - 'scripts/bump-release-version.sh'
       - 'plugins/agent-guard/bin/agent-guard'
+      - 'plugins/agent-guard/hooks/launch.sh'
+      - 'plugins/agent-guard/bin/lib/**'
       - 'tests/**'
       - 'plugins/agent-guard/config/**'
       - '.github/workflows/ci.yml'
@@ -25,7 +22,7 @@ on:
 permissions:
   contents: read
 
-# Replace only obsolete runs of the same PR. Non-PR runs have unique groups.
+# Replace only obsolete runs of the same PR. Manual runs have unique groups.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -34,7 +31,7 @@ jobs:
   contracts:
     name: Native redactor contracts
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -49,6 +46,9 @@ jobs:
           cargo +1.85.1 clippy --manifest-path native/devtools/Cargo.toml --locked --all-targets -- -D warnings
           cargo +1.85.1 test --manifest-path native/devtools/Cargo.toml --locked
           cargo +1.85.1 build --release --locked --manifest-path native/devtools/Cargo.toml
+          cargo +1.85.1 fmt --manifest-path native/hook-core/Cargo.toml --check
+          cargo +1.85.1 clippy --manifest-path native/hook-core/Cargo.toml --locked --all-targets -- -D warnings
+          cargo +1.85.1 test --manifest-path native/hook-core/Cargo.toml --locked
       - name: Pin reference jq
         run: |
           curl -fL https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64 -o "$RUNNER_TEMP/jq"
@@ -78,19 +78,92 @@ jobs:
         run: |
           native/devtools/target/release/agent-guard-devtools native-integration --core "$PWD/native/redaction-core/target/release/agent-guard-redact" --scanner "$RUNNER_TEMP/gitleaks"
       - name: Developer tool compatibility contracts
-        run: sh tests/devtools.sh "$PWD/native/devtools/target/release/agent-guard-devtools"
-      - name: Native scanner and output regression partition
+        run: sh tests/devtools.sh "$PWD/native/devtools/target/release/agent-guard-devtools" "$RUNNER_TEMP/gitleaks"
+      # Partition 4 of tests/run.sh is split into three parts (the other two run in
+      # scanner-partitions); the job ran 18 to 22 minutes of one 25-minute limit.
+      - name: Native scanner and output regression partition (part 1)
         env:
           AGENT_GUARD_TEST_SHARD: '4'
+          AGENT_GUARD_TEST_PART: '1'
         run: |
           export AGENT_GUARD_RUST_CORE_BIN="$PWD/native/redaction-core/target/release/agent-guard-redact"
           sh tests/native-suite.sh
           sh tests/native-suite.sh audit
 
+  scanner-partitions:
+    # Parts 2 and 3 of partition 4: the gitleaks-heavy suites (readiness cache,
+    # killed hook processes, .gitleaksignore) that ran inside the contracts job.
+    name: Native scanner partition (part ${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the pinned native core
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --release --locked --manifest-path native/redaction-core/Cargo.toml
+      - name: Pin reference jq
+        run: |
+          curl -fL https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64 -o "$RUNNER_TEMP/jq"
+          echo "5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5  $RUNNER_TEMP/jq" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/jq"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Install pinned real scanner
+        run: |
+          scanner_version=$(sed -n 's/^  GITLEAKS_VERSION: "\([^"]*\)"/\1/p' .github/workflows/ci.yml)
+          scanner_checksum=$(sed -n 's/^  GITLEAKS_CHECKSUM_LINUX_X64: "\([^"]*\)"/\1/p' .github/workflows/ci.yml)
+          test -n "$scanner_version" && test -n "$scanner_checksum"
+          archive="gitleaks_${scanner_version}_linux_x64.tar.gz"
+          scanner_tmp=$(mktemp -d)
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${scanner_version}/${archive}" -o "$scanner_tmp/$archive"
+          echo "$scanner_checksum  $scanner_tmp/$archive" | sha256sum -c -
+          tar -xzf "$scanner_tmp/$archive" -C "$scanner_tmp" gitleaks
+          install -m 755 "$scanner_tmp/gitleaks" "$RUNNER_TEMP/gitleaks"
+          rm -rf "$scanner_tmp"
+      - name: Native scanner regression partition (part ${{ matrix.part }})
+        env:
+          AGENT_GUARD_TEST_SHARD: '4'
+          AGENT_GUARD_TEST_PART: ${{ matrix.part }}
+        run: |
+          export AGENT_GUARD_RUST_CORE_BIN="$PWD/native/redaction-core/target/release/agent-guard-redact"
+          sh tests/native-suite.sh
+
+  hook-core-linux-arm:
+    # The core's open flags differ by kernel and architecture; ubuntu-latest
+    # covers x86_64 in the contracts job, this covers aarch64.
+    name: Native hook core tests (aarch64 Linux)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Pinned compiler
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Unit tests
+        run: cargo +1.85.1 test --manifest-path native/hook-core/Cargo.toml --locked
+      # The core embeds bin/agent-guard and bin/lib, which every release bump
+      # edits; release verification does not run these tests.
+      - name: Unit tests after a release bump
+        run: |
+          sh scripts/bump-release-version.sh 99.0.0
+          [ "$(plugins/agent-guard/bin/agent-guard version)" = 'agent-guard 99.0.0' ]
+          cargo +1.85.1 test --manifest-path native/hook-core/Cargo.toml --locked
+
   developer-tools:
     name: Developer tools (${{ matrix.os }})
+    # macOS runners queue for hours: release PRs and manual runs only.
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # The macOS native hook differential alone took 14 minutes for 371 cases
+    # (2026-12-06); runner speed varies up to 2x.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -120,12 +193,6 @@ jobs:
               jq_arch=arm64
               jq_sha=0bbe619e663e0de2c550be2fe0d240d076799d6f8a652b70fa04aea8a8362e8a
               ;;
-            8.30.1:x86_64)
-              scanner_arch=x64
-              scanner_sha=dfe101a4db2255fc85120ac7f3d25e4342c3c20cf749f2c20a18081af1952709
-              jq_arch=amd64
-              jq_sha=4155822bbf5ea90f5c79cf254665975eb4274d426d0709770c21774de5407443
-              ;;
             *) echo 'unsupported macOS scanner pin or architecture' >&2; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/native-bin"
@@ -145,3 +212,17 @@ jobs:
           native/devtools/target/release/agent-guard-devtools native-redaction --core "$AGENT_GUARD_RUST_CORE_BIN"
           native/devtools/target/release/agent-guard-devtools native-integration --core "$AGENT_GUARD_RUST_CORE_BIN" --scanner "$RUNNER_TEMP/native-bin/gitleaks"
           sh tests/native-suite.sh audit
+      - name: macOS native hook core differential (AGENT_GUARD_NATIVE_HOOKS)
+        if: runner.os == 'macOS'
+        run: |
+          # A CLI change not yet reviewed for the core (exit 3) builds no core,
+          # so there is nothing to compare; any other failure fails the job.
+          status=0
+          sh scripts/build-hook-core.sh aarch64-apple-darwin plugins/agent-guard/libexec || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo '::warning::bin/agent-guard or bin/lib changed since the native hook core was reviewed; no core built, differential skipped'
+            exit 0
+          fi
+          [ "$status" -eq 0 ]
+          sh tests/native-hook-differential.sh "$PWD/native/devtools/target/release/agent-guard-devtools" \
+            "$RUNNER_TEMP/native-bin/gitleaks" "$RUNNER_TEMP/native-bin/jq" "$RUNNER_TEMP"

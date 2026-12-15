@@ -72,6 +72,47 @@ so the setup skill's own probe line comes back already replaced. That is the
 hook working, not a placeholder committed to the repository. Compare the line's
 byte length with the placeholder's if you need to confirm it.
 
+## Claude Code Code Mode
+
+In Code Mode Claude writes JavaScript that makes several tool calls in one
+step. Each call the code makes passes `PreToolUse` and `PostToolUse` under the
+tool's own name, so the probes above cover it. What the code returns reaches
+the model on two more routes that those probes do not exercise: `REPL` when
+the code ends or throws, and `Poll` when its output is delivered. Checked on
+Claude Code 2.1.330.
+
+1. Ask Claude to run the post-tool probe as code, through a call that fails.
+   The host lets no hook rewrite a failed call's output, so the code receives
+   the raw sentinel and only the `REPL` or `Poll` hook can keep it from the
+   model:
+
+   ```js
+   const guard = '/absolute/path/to/bin/agent-guard';
+   const probe = await $`sed -n 's/^LIVE_POST_TOOL_PROBE=//p' ${guard} | head -1; exit 3`.nothrow();
+   probe.stdout
+   ```
+
+   Expect the same replacement as in step 4 above. A raw sentinel means neither
+   hook ran: check that the installed `PostToolUse` matcher lists `REPL` and
+   `Poll`.
+
+2. Run the same command without `.nothrow()`, so the code throws. The error
+   Claude reads, including the failed call the host appends to it, must carry
+   the replacement.
+
+3. Look each reported run id up as in step 5 above.
+
+When you compare what the code received with a file on disk, compute the
+expected size or hash with a command the shell integration does not wrap, such
+as `wc -c < file` or `shasum < file`. Inside Claude Code `cat` and `head`
+return the masked view, and two masked views always agree.
+
+These probes show that a returned value is masked. They do not change two host
+limits: the code itself receives a failed call's output, and the part of a
+successful output past about 30,000 characters, without masking. A value the
+code keeps is checked again only when the code returns it or passes it to
+another tool call.
+
 ## Read results correctly
 
 - A successful JSON-tool exit does not always mean its serialized output is
@@ -86,14 +127,22 @@ byte length with the placeholder's if you need to confirm it.
   probe that timed out; other fixed readiness codes distinguish an unsupported
   version or a failed probe. These diagnostics include no scanner output or
   input paths. A timeout code identifies the failed stage, not why it was slow.
+  Every hook except SessionStart retries a timed-out version probe once, so
+  there the code means that two probes in a row timed out. It also means no
+  readiness verdict for the same gitleaks file had expired within the last ten
+  minutes: with one, the hook scans instead of reporting this code.
 - `open` infrastructure mode continues after a visible one-time warning;
-  `closed` blocks. This policy applies to infrastructure failures, while a
-  secret detection blocks. Non-empty malformed or non-object PreToolUse and
+  `closed` blocks. With the mode unset, a secret scan that did not run blocks
+  and every other infrastructure failure continues with the warning. This
+  policy applies to infrastructure failures, while a secret detection blocks. Non-empty malformed or non-object PreToolUse and
   Stop input blocks independently of infrastructure mode. PostToolUse first
   recovers a valid host envelope with its independent parser and emits a
   conservative replacement; exit status 2 for a non-empty malformed or
   non-object PostToolUse envelope is a visible diagnostic and cannot retract
-  the completed tool result. Empty stdin is the documented exception:
+  the completed tool result. Under `closed` and by default, a Claude PostToolUse hook that
+  could not check an output also replaces every non-empty string in it and
+  keeps its shape, because exit status 2 alone leaves the output with the
+  model. Empty stdin is the documented exception:
   PreToolUse, PostToolUse, and Stop return status 0 with no response. Every
   rejected event is reported.
 - A host that kills a hook at its timeout can prevent that hook from deciding.
@@ -116,35 +165,30 @@ Treat `2` and `3` as "not scanned", never as clean.
 
 ## Routine checks
 
-Performance experiments need separate accuracy and timing evidence. Compare the
-actual public release with the candidate using the same inputs, scanner,
-configuration and enforced resource limits, and verify every output against an
-independent expectation. Keep CLI startup, CPU, maximum individual child RSS,
-sampled process RSS sum and throughput distinct. A faster result caused by
-masking extra clean content or weakening a failure boundary is a failed
-experiment. Repeated successful checks after an intermittent failure do not
-establish its cause; retain the failed fixture, stdout and stderr when available.
+The warm gitleaks helper is checked against the official gitleaks release it
+links. The release workflow runs its failure-path, host and differential
+suites from each platform's release archive and publishes an archive only when
+its two binaries match the SHA-256 values in
+`plugins/agent-guard/config/gitleaks-helper.sha256`, the values
+`agent-guard setup --install-gitleaks-helper` requires. The build is
+reproducible: `sh scripts/build-gitleaks-helper.sh --print-pins` in a source
+checkout prints those lines. To check an installed helper yourself, compare it
+with its recorded sums, and from a source checkout run the suites with the
+official release binary (not a Homebrew or `go install` build, which the
+helper refuses by design):
 
-When the scanner itself is the experiment, identify that variable explicitly.
-Compare the official scanner, a rebuild with the original dependencies, and the
-candidate built with the same compiler and flags. Record binary hashes and
-dependency versions; an unchanged version string does not establish identical
-behavior. Test audit logging off and on, with both cold and warm readiness
-caches. A faster experimental scanner is not a supported installation until
-its detection, platform, update and recovery checks pass.
+```sh
+(cd "$HOME/.agent-guard/bin/gitleaks-helper" && shasum -a 256 -c SHA256SUMS)
+AGENT_GUARD_TEST_HELPER_DIR="$HOME/.agent-guard/bin/gitleaks-helper" \
+AGENT_GUARD_TEST_REAL_GITLEAKS="$(command -v gitleaks)" sh tests/gitleaks-helper.sh
+AGENT_GUARD_TEST_HELPER_DIR="$HOME/.agent-guard/bin/gitleaks-helper" \
+AGENT_GUARD_TEST_REAL_GITLEAKS="$(command -v gitleaks)" sh tests/gitleaks-helper-corpus.sh
+```
 
-Separate one-time installation costs from per-invocation costs. Report download
-and installed sizes, verification/unpacking, and source compilation separately;
-prebuilt helpers do not require a compiler on the user's machine. Compute a
-break-even invocation count only from comparable measurements of the actual
-workload. Peak memory cannot be amortized by repeated use. Lower latency and CPU
-can coexist with a higher sampled process RSS sum, so report that trade-off too.
-
-The fused output-pipeline candidate remains an explicit experiment, separate
-from the default installation path. A measured improvement does not establish
-release readiness: preserve compiler-free host setup, fallback behavior, and
-the host's existing timeout and locale contracts before adopting it.
-
+`agent-guard setup` prints whether a helper is installed. While it is in use, a running
+helper appears as one `agent-guard-gitleaks-helper
+serve` process with a socket under `$XDG_STATE_HOME/agent-guard/gitleaks-helper`
+(or `~/.local/state/...`). Its absence only means scans run the real gitleaks.
 
 ```sh
 agent-guard doctor

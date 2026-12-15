@@ -16,8 +16,35 @@ export AG_PLUGIN_TEST_EXPECTED_TAG="$CLI_TAG"
 export AG_PLUGIN_TEST_OLD_VERSION="$OLD_VERSION"
 export AG_PLUGIN_TEST_OLD_TAG="$OLD_TAG"
 CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-plugin-test.XXXXXX")
-trap 'rm -rf "$CASE_ROOT"' EXIT INT TERM
+
+# Ends what a Codex stub left running: the stub by its recorded PID and, when
+# the probe has a process group other than this suite's, that group. A PID is
+# signalled only while its command line still names this run's private
+# directory, so a PID the system has reused is never touched.
+reap_trust_servers() {
+  reap_own_group=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ')
+  for reap_pidfile in "$CASE_ROOT"/*/server-pids; do
+    [ -f "$reap_pidfile" ] || continue
+    while IFS= read -r reap_pid; do
+      case "$reap_pid" in ''|*[!0-9]*) continue ;; esac
+      case "$(ps -o command= -p "$reap_pid" 2>/dev/null)" in
+        *"$CASE_ROOT/"*) ;;
+        *) continue ;;
+      esac
+      reap_group=$(ps -o pgid= -p "$reap_pid" 2>/dev/null | tr -d ' ')
+      case "$reap_own_group:$reap_group" in
+        :*|*:|*[!0-9:]*|"$reap_group:$reap_group") ;;
+        *) kill -KILL -"$reap_group" 2>/dev/null ;;
+      esac
+      kill -KILL "$reap_pid" 2>/dev/null
+    done <"$reap_pidfile"
+  done
+  return 0
+}
+
+trap 'reap_trust_servers; rm -rf "$CASE_ROOT"' EXIT INT TERM
 REAL_JQ=$(command -v jq)
+REAL_SETSID=$(command -v setsid 2>/dev/null) || REAL_SETSID=
 REAL_MKTEMP=$(command -v mktemp)
 REAL_RM=$(command -v rm)
 pass=0
@@ -36,6 +63,9 @@ new_case() {
   mkdir -p "$case_managed"
   : >"$case_log"
   ln -s "$REAL_JQ" "$case_bin/jq"
+  # The CLI under test is on PATH, as for a standalone install, so its retry
+  # advice keeps the short name (tests/cli-guidance.sh covers plugin-only).
+  ln -s "$GUARD" "$case_bin/agent-guard"
   export AG_PLUGIN_TEST_LOG="$case_log"
   export AG_PLUGIN_TEST_MARKETPLACE=absent
   export AG_PLUGIN_TEST_INSTALLED=0
@@ -46,6 +76,11 @@ new_case() {
   # run_guard keeps the real curl reachable; stay offline unless a case
   # installs mock_release_curl.
   export AGENT_GUARD_RELEASE_CHECK=off
+  # Keep call logs exact; trust cases opt in through trust_case.
+  export AGENT_GUARD_CODEX_TRUST_CHECK=off
+  unset AG_PLUGIN_TEST_TRUST AG_PLUGIN_TEST_TRUST_REQUESTS AG_PLUGIN_TEST_TRUST_PIDFILE \
+    AG_PLUGIN_TEST_TRUST_CHILD AG_PLUGIN_TEST_TRUST_GATE AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT \
+    AGENT_GUARD_GITLEAKS_BIN
 }
 
 # Mock the GitHub releases/latest HEAD redirect. $1 is the tag the redirect
@@ -861,6 +896,495 @@ if run_guard plugin update --host claude \
   ok 'update no-op prints an older published release verbatim without a forward block'
 else
   not_ok 'update no-op prints an older published release verbatim without a forward block'
+fi
+
+# --- Codex hook trust (app-server hooks/list) --------------------------------
+
+trust_case() {
+  new_case "$1"
+  add_host codex
+  export AGENT_GUARD_CODEX_TRUST_CHECK=on AG_PLUGIN_TEST_TRUST="$2"
+  export AG_PLUGIN_TEST_TRUST_REQUESTS="$case_dir/requests"
+  export AG_PLUGIN_TEST_TRUST_PIDFILE="$case_dir/server-pids"
+  export AGENT_GUARD_GITLEAKS_BIN="$ROOT/tests/fixtures/mock-gitleaks"
+  : >"$case_dir/requests"
+}
+
+run_doctor_here() {
+  (cd "$case_dir" && run_guard doctor)
+}
+
+case_cwd() { (cd "$case_dir" && pwd -P); }
+
+no_server_left() {
+  [ -s "$case_dir/server-pids" ] || return 1
+  while IFS= read -r server_pid; do
+    kill -0 "$server_pid" 2>/dev/null && return 1
+  done <"$case_dir/server-pids"
+  return 0
+}
+
+trust_line() { grep 'codex hook trust:' "$case_dir/err"; }
+
+new_case doctor_trust_baseline
+export AGENT_GUARD_GITLEAKS_BIN="$ROOT/tests/fixtures/mock-gitleaks"
+if run_doctor_here && ! grep -q 'codex hook trust' "$case_dir/err"; then
+  ok 'doctor baseline passes and runs no Codex trust check without codex on PATH'
+else
+  not_ok 'doctor baseline passes and runs no Codex trust check without codex on PATH'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case doctor_trust_ok trusted
+if run_doctor_here \
+   && trust_line | grep -Fq "codex hook trust: ok (agent-guard hooks are trusted and enabled for $(case_cwd);" \
+   && grep -Fq 'host hook protection: unverified' "$case_dir/err" \
+   && sed -n 1p "$case_dir/requests" | grep -Fq '"method":"initialize"' \
+   && sed -n 2p "$case_dir/requests" | grep -Fq '"method":"initialized"' \
+   && sed -n 3p "$case_dir/requests" | jq -e --arg cwd "$(case_cwd)" '.method == "hooks/list" and .params.cwds == [$cwd]' >/dev/null \
+   && grep -Fxq 'codex app-server' "$case_log" \
+   && no_server_left; then
+  ok 'doctor reports trusted agent-guard Codex hooks for the current directory and keeps dispatch unverified'
+else
+  not_ok 'doctor reports trusted agent-guard Codex hooks for the current directory and keeps dispatch unverified'
+  sed 's/^/  stderr: /' "$case_dir/err"
+  sed 's/^/  request: /' "$case_dir/requests"
+fi
+
+trust_case doctor_trust_managed managed
+if run_doctor_here && trust_line | grep -Fq 'codex hook trust: ok'; then
+  ok 'doctor treats managed agent-guard Codex hooks as trusted'
+else
+  not_ok 'doctor treats managed agent-guard Codex hooks as trusted'
+fi
+
+for trust_mode in modified untrusted mixed; do
+  trust_case "doctor_trust_$trust_mode" "$trust_mode"
+  case "$trust_mode" in
+    mixed) want='(postToolUse, stop)' ;;
+    *) want='(preToolUse, postToolUse, sessionStart, userPromptSubmit, stop)' ;;
+  esac
+  run_doctor_here
+  status=$?
+  if [ "$status" -eq 1 ] \
+     && trust_line | grep -Fq "codex hook trust: needs review for $(case_cwd) $want; Codex skips these agent-guard hooks until they are trusted again" \
+     && grep -Fq "choose 'Review hooks' at 'Hooks need review'" "$case_dir/err" \
+     && grep -Fq 'Source is agent-guard@agent-guard' "$case_dir/err" \
+     && grep -Fq 'restart Codex sessions that were already running' "$case_dir/err" \
+     && grep -Fq 'agent-guard: release:' "$case_dir/err"; then
+    ok "doctor fails and gives re-trust steps for $trust_mode agent-guard Codex hooks"
+  else
+    not_ok "doctor fails and gives re-trust steps for $trust_mode agent-guard Codex hooks (status $status)"
+    sed 's/^/  stderr: /' "$case_dir/err"
+  fi
+done
+
+trust_case doctor_trust_disabled disabled
+run_doctor_here
+status=$?
+if [ "$status" -eq 1 ] \
+   && trust_line | grep -Fq "codex hook trust: disabled for $(case_cwd) (preToolUse);" \
+   && ! grep -q 'needs review' "$case_dir/err"; then
+  ok 'doctor fails when Codex has an agent-guard hook turned off'
+else
+  not_ok "doctor fails when Codex has an agent-guard hook turned off (status $status)"
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case doctor_trust_none none
+if run_doctor_here \
+   && trust_line | grep -Fq "codex hook trust: Codex loads no agent-guard hooks for $(case_cwd) (plugin not installed or not enabled for Codex)"; then
+  ok 'doctor reports no loaded agent-guard Codex hooks without failing and ignores a modified non-agent-guard hook'
+else
+  not_ok 'doctor reports no loaded agent-guard Codex hooks without failing and ignores a modified non-agent-guard hook'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+for trust_mode in missing duplicate unknown badtype errors errors-none malformed corrupt-tail init-error silent; do
+  trust_case "doctor_trust_$trust_mode" "$trust_mode"
+  case "$trust_mode" in
+    missing|duplicate) want='expected agent-guard hooks are missing or duplicated' ;;
+    unknown) want='unknown hook trust status' ;;
+    badtype) want='unexpected agent-guard hook entry' ;;
+    errors|errors-none) want='Codex reported hook configuration errors' ;;
+    malformed|corrupt-tail) want='unreadable Codex reply' ;;
+    init-error|silent) want='Codex app-server did not initialize' ;;
+  esac
+  # No reply these servers send completes, so the query lasts its whole limit.
+  case "$trust_mode" in
+    malformed|silent) export AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT=3 ;;
+  esac
+  run_doctor_here
+  status=$?
+  if [ "$status" -eq 0 ] \
+     && trust_line | grep -Fxq "agent-guard: codex hook trust: unverified ($want)" \
+     && ! grep -q 'codex hook trust: ok' "$case_dir/err"; then
+    ok "doctor reports $trust_mode Codex replies as unverified, never ok, without changing its exit status"
+  else
+    not_ok "doctor reports $trust_mode Codex replies as unverified, never ok, without changing its exit status (status $status)"
+    sed 's/^/  stderr: /' "$case_dir/err"
+  fi
+done
+
+trust_case doctor_trust_errors_modified errors-modified
+run_doctor_here
+status=$?
+if [ "$status" -eq 1 ] && trust_line | grep -Fq 'codex hook trust: needs review for'; then
+  ok 'doctor still fails on agent-guard Codex hooks that need review when Codex also reports hook errors'
+else
+  not_ok "doctor still fails on agent-guard Codex hooks that need review when Codex also reports hook errors (status $status)"
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+# The launcher can be interrupted before it calls setsid, so no probe group
+# exists yet; exit cleanup must still end the probe instead of waiting on it.
+trust_case doctor_trust_signal_before_group trusted
+printf '%s\n' '#!/bin/sh' \
+  'case "$*" in *agent-guard-codex-trust*) printf "%s\n" "$$" >"$AG_TEST_LAUNCHER_PID"; exec sleep 30 ;; esac' \
+  "exec perl -MPOSIX -e 'POSIX::setsid() >= 0 or exit 125; exec @ARGV; exit 126' \"\$@\"" \
+  >"$case_bin/setsid"
+chmod +x "$case_bin/setsid"
+export AG_TEST_LAUNCHER_PID="$case_dir/launcher-pid"
+(cd "$case_dir" && PATH="$case_bin:/usr/bin:/bin" exec "$GUARD" doctor >"$case_dir/out" 2>"$case_dir/err") &
+guard_pid=$!
+tries=0
+while [ ! -s "$AG_TEST_LAUNCHER_PID" ] && [ "$tries" -lt 100 ]; do
+  sleep 0.1; tries=$((tries + 1))
+done
+kill -TERM "$guard_pid" 2>/dev/null
+tries=0
+while kill -0 "$guard_pid" 2>/dev/null && [ "$tries" -lt 50 ]; do
+  sleep 0.1; tries=$((tries + 1))
+done
+guard_done=1
+if kill -0 "$guard_pid" 2>/dev/null; then
+  guard_done=0
+  kill -KILL "$guard_pid" 2>/dev/null
+fi
+wait "$guard_pid" 2>/dev/null
+status=$?
+launcher_pid=$(cat "$AG_TEST_LAUNCHER_PID" 2>/dev/null)
+launcher_gone=0
+if [ -n "$launcher_pid" ]; then
+  if kill -0 "$launcher_pid" 2>/dev/null; then
+    kill -KILL "$launcher_pid" 2>/dev/null
+  else
+    launcher_gone=1
+  fi
+fi
+if [ "$guard_done" -eq 1 ] && [ "$status" -eq 143 ] && [ "$launcher_gone" -eq 1 ]; then
+  ok 'doctor interrupted before the Codex probe group exists exits promptly and ends the probe'
+else
+  not_ok "doctor interrupted before the Codex probe group exists exits promptly and ends the probe (done $guard_done, status $status, launcher_gone $launcher_gone)"
+fi
+unset AG_TEST_LAUNCHER_PID
+
+trust_case doctor_trust_init_error_order init-error
+run_doctor_here
+if ! grep -Fq 'hooks/list' "$case_dir/requests" && grep -Fq '"method":"initialize"' "$case_dir/requests"; then
+  ok 'doctor sends hooks/list only after a successful initialize reply'
+else
+  not_ok 'doctor sends hooks/list only after a successful initialize reply'
+  sed 's/^/  request: /' "$case_dir/requests"
+fi
+
+trust_case doctor_trust_off modified
+export AGENT_GUARD_CODEX_TRUST_CHECK=off
+if run_doctor_here \
+   && trust_line | grep -Fxq 'agent-guard: codex hook trust: unverified (check skipped by AGENT_GUARD_CODEX_TRUST_CHECK=off)' \
+   && ! grep -Fq 'app-server' "$case_log"; then
+  ok 'AGENT_GUARD_CODEX_TRUST_CHECK=off skips the Codex query and reports unverified'
+else
+  not_ok 'AGENT_GUARD_CODEX_TRUST_CHECK=off skips the Codex query and reports unverified'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case doctor_trust_keeps_failure modified
+export AGENT_GUARD_GITLEAKS_BIN="$case_dir/no-gitleaks"
+run_doctor_here
+status=$?
+if [ "$status" -eq 1 ] && trust_line | grep -Fq 'needs review'; then
+  ok 'doctor keeps a dependency failure status when Codex hooks also need review'
+else
+  not_ok "doctor keeps a dependency failure status when Codex hooks also need review (status $status)"
+fi
+
+for trust_mode in hang linger spawn; do
+  trust_case "doctor_trust_$trust_mode" "$trust_mode"
+  # The client's deadline is a whole second, so a limit of 1 leaves a server
+  # that does answer anywhere from a full second to none. Only hang has to run
+  # into the limit; linger still ends at limit + 3 (watchdog), inside the bound.
+  case "$trust_mode" in
+    hang) trust_limit=1 ;;
+    linger) trust_limit=2 ;;
+    *) trust_limit=3 ;;
+  esac
+  export AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT=$trust_limit AG_PLUGIN_TEST_TRUST_CHILD="$case_dir/child-pid"
+  case "$trust_mode" in
+    hang) want='agent-guard: codex hook trust: unverified (Codex app-server did not initialize)' ;;
+    *) want="agent-guard: codex hook trust: ok (agent-guard hooks are trusted and enabled for $(case_cwd); configuration snapshot, not observed dispatch)" ;;
+  esac
+  started=$(date +%s)
+  run_doctor_here
+  elapsed=$(( $(date +%s) - started ))
+  child_gone=1
+  if [ "$trust_mode" = spawn ]; then
+    child_gone=0
+    [ -s "$case_dir/child-pid" ] && ! kill -0 "$(cat "$case_dir/child-pid")" 2>/dev/null && child_gone=1
+  fi
+  if [ "$elapsed" -le 8 ] \
+     && trust_line | grep -Fxq "$want" \
+     && no_server_left && [ "$child_gone" -eq 1 ]; then
+    ok "doctor bounds a $trust_mode Codex app-server and leaves no probe process behind"
+  else
+    not_ok "doctor bounds a $trust_mode Codex app-server and leaves no probe process behind (elapsed ${elapsed}s, child_gone $child_gone)"
+    sed 's/^/  stderr: /' "$case_dir/err"
+  fi
+  reap_trust_servers
+done
+
+# SIGKILL of the guard's whole process group runs no exit cleanup and takes
+# the guard's watchdog with it, as when a runner ends a timed-out job. The
+# probe has a session of its own, so it has to end itself. In hang_term the
+# watchdog had already sent TERM to the probe group when it was killed.
+for killed_case in hang linger hang_term spawn; do
+  trust_mode=${killed_case%_term}
+  trust_case "doctor_trust_${killed_case}_guard_killed" "$trust_mode"
+  export AG_PLUGIN_TEST_TRUST_CHILD="$case_dir/child-pid"
+  # As in the loop above, hang never answers and linger has to answer before
+  # the limit. spawn answers only once the guard is gone, and then has to end
+  # long before its limit: the server exits by itself, so the deadline must
+  # not be what ends the helper it leaves behind.
+  case "$trust_mode" in
+    hang) export AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT=1 ;;
+    linger) export AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT=2 ;;
+    spawn) export AG_PLUGIN_TEST_CODEX_TRUST_TIMEOUT=30 AG_PLUGIN_TEST_TRUST_GATE="$case_dir/gate" ;;
+  esac
+  # This setsid starts the launcher the guard would use. For the probe it
+  # first records its PID, which the probe keeps as its process group.
+  printf '%s\n' '#!/bin/sh' \
+    'case "$*" in *agent-guard-codex-trust*) printf "%s\n" "$$" >"$AG_TEST_PROBE_GROUP" ;; esac' \
+    '[ -z "$AG_TEST_REAL_SETSID" ] || exec "$AG_TEST_REAL_SETSID" "$@"' \
+    "exec perl -MPOSIX -e 'POSIX::setsid() >= 0 or exit 125; exec @ARGV; exit 126' \"\$@\"" \
+    >"$case_bin/setsid"
+  chmod +x "$case_bin/setsid"
+  export AG_TEST_PROBE_GROUP="$case_dir/probe-group" AG_TEST_REAL_SETSID="$REAL_SETSID"
+  # SIGKILL skips the guard's exit trap, so its run directory has to be where
+  # this suite removes it.
+  (cd "$case_dir" && PATH="$case_bin:/usr/bin:/bin" && TMPDIR=$case_dir && export PATH TMPDIR \
+    && exec setsid "$GUARD" doctor >"$case_dir/out" 2>"$case_dir/err") &
+  guard_pid=$!
+  # linger blocks only after it has read hooks/list.
+  tries=0
+  until [ -s "$case_dir/server-pids" ] \
+      && { [ "$trust_mode" != linger ] || grep -Fq '"method":"hooks/list"' "$case_dir/requests"; }; do
+    [ "$tries" -lt 100 ] || break
+    sleep 0.1; tries=$((tries + 1))
+  done
+  probe_group=$(cat "$case_dir/probe-group" 2>/dev/null)
+  # Without a guard that leads its own group and a probe in another one, the
+  # kill below would not be the case under test.
+  staged=0
+  case "$probe_group" in
+    ''|*[!0-9]*|"$guard_pid") ;;
+    *) [ "$tries" -lt 100 ] && kill -0 -"$guard_pid" 2>/dev/null && kill -0 -"$probe_group" 2>/dev/null && staged=1 ;;
+  esac
+  if [ "$staged" -eq 1 ]; then
+    kill -KILL -"$guard_pid" 2>/dev/null
+  else
+    kill -KILL "$guard_pid" 2>/dev/null
+  fi
+  # The server is released before the killed guard is reaped: the probe must
+  # not take a PID that still exists for a guard that will clean up.
+  case "$staged:$killed_case" in
+    1:hang_term) kill -TERM -"$probe_group" 2>/dev/null ;;
+    1:spawn) : >"$case_dir/gate" ;;
+  esac
+  wait "$guard_pid" 2>/dev/null
+  status=$?
+  # A killed process stays visible to kill -0 until its new parent reaps it,
+  # so the group can be empty a moment before its last PID is gone.
+  left=1
+  tries=0
+  while [ "$staged" -eq 1 ] && [ "$tries" -lt 100 ]; do
+    if ! kill -0 -"$probe_group" 2>/dev/null && no_server_left \
+       && { [ "$trust_mode" != spawn ] \
+            || { [ -s "$case_dir/child-pid" ] && ! kill -0 "$(cat "$case_dir/child-pid")" 2>/dev/null; }; }; then
+      left=0
+      break
+    fi
+    sleep 0.1; tries=$((tries + 1))
+  done
+  if [ "$staged" -eq 1 ] && [ "$status" -eq 137 ] && [ "$left" -eq 0 ]; then
+    ok "a $killed_case Codex app-server ends with its probe group after the guard's process group is killed"
+  else
+    not_ok "a $killed_case Codex app-server ends with its probe group after the guard's process group is killed (staged $staged, guard status $status, waited $tries)"
+    # Staging saw this group seconds ago; end it here even where ps is denied.
+    [ "$staged" -eq 0 ] || kill -KILL -"$probe_group" 2>/dev/null
+  fi
+  reap_trust_servers
+done
+unset AG_TEST_PROBE_GROUP AG_TEST_REAL_SETSID
+
+trust_case plugin_status_trust modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=1
+if run_guard plugin status --host codex \
+   && grep -Fq 'codex: installed, enabled' "$case_dir/out" \
+   && trust_line | grep -Fq 'codex hook trust: needs review'; then
+  ok 'plugin status keeps its exit status and warns about Codex hooks that need review'
+else
+  not_ok 'plugin status keeps its exit status and warns about Codex hooks that need review'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case plugin_status_trust_disabled_plugin modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=disabled
+if run_guard plugin status --host codex \
+   && ! grep -Fq 'app-server' "$case_log" && ! trust_line >/dev/null; then
+  ok 'plugin status skips the Codex trust query for a disabled plugin'
+else
+  not_ok 'plugin status skips the Codex trust query for a disabled plugin'
+fi
+
+trust_case plugin_status_trust_none none
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=1
+if run_guard plugin status --host codex \
+   && trust_line | grep -Fq 'codex hook trust: unverified (Codex lists no agent-guard hooks for'; then
+  ok 'plugin status treats an installed plugin with no listed hooks as unverified'
+else
+  not_ok 'plugin status treats an installed plugin with no listed hooks as unverified'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case plugin_install_trust untrusted
+if run_guard plugin install --host codex \
+   && grep -Fxq 'codex plugin add agent-guard@agent-guard' "$case_log" \
+   && grep -Fxq 'codex app-server' "$case_log" \
+   && [ "$(grep -n -Fx 'codex app-server' "$case_log" | cut -d: -f1)" -gt "$(grep -n -Fx 'codex plugin add agent-guard@agent-guard' "$case_log" | cut -d: -f1)" ] \
+   && trust_line | grep -Fq 'needs review'; then
+  ok 'plugin install checks Codex hook trust after installing and keeps its exit status'
+else
+  not_ok 'plugin install checks Codex hook trust after installing and keeps its exit status'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case plugin_install_noop_trust modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=1
+if run_guard plugin install --host codex \
+   && grep -q 'already installed and enabled' "$case_dir/out" \
+   && trust_line | grep -Fq 'needs review'; then
+  ok 'plugin install no-op still reports Codex hooks that need review'
+else
+  not_ok 'plugin install no-op still reports Codex hooks that need review'
+fi
+
+trust_case plugin_update_noop_trust modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=1
+if run_guard plugin update --host codex \
+   && grep -q 'already matches this CLI' "$case_dir/out" \
+   && trust_line | grep -Fq 'needs review'; then
+  ok 'plugin update no-op still reports Codex hooks that need review'
+else
+  not_ok 'plugin update no-op still reports Codex hooks that need review'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case plugin_update_trust modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=old
+if run_guard plugin update --host codex \
+   && [ "$(grep -n -Fx 'codex app-server' "$case_log" | cut -d: -f1)" -gt "$(grep -n -F 'codex plugin marketplace upgrade' "$case_log" | cut -d: -f1)" ] \
+   && trust_line | grep -Fq 'needs review'; then
+  ok 'plugin update checks Codex hook trust after the upgrade and keeps its exit status'
+else
+  not_ok 'plugin update checks Codex hook trust after the upgrade and keeps its exit status'
+  sed 's/^/  stderr: /' "$case_dir/err"
+fi
+
+trust_case plugin_update_failed_trust modified
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=old
+export AG_PLUGIN_TEST_FAIL='codex:plugin marketplace upgrade'
+if ! run_guard plugin update --host codex && ! grep -Fq 'app-server' "$case_log"; then
+  ok 'a failed plugin update reports the failure without a Codex trust query'
+else
+  not_ok 'a failed plugin update reports the failure without a Codex trust query'
+fi
+
+# The expected event set must track the Codex manifest the plugin ships.
+expected_events=$(sed -n "s/^CODEX_TRUST_EVENTS='\(.*\)'\$/\1/p" "$GUARD" | jq -c 'sort')
+manifest_events=$(jq -c '[.hooks | keys[] | (.[0:1] | ascii_downcase) + .[1:]] | sort' "$ROOT/plugins/agent-guard/hooks.json" 2>/dev/null)
+if [ -n "$expected_events" ] && [ "$expected_events" = "$manifest_events" ]; then
+  ok 'the expected Codex trust events match the shipped Codex hooks manifest'
+else
+  not_ok "the expected Codex trust events match the shipped Codex hooks manifest ($expected_events vs $manifest_events)"
+fi
+
+# --- status --check: exit 1 only on version or marketplace-pin drift ---
+
+for check_host in claude codex; do
+  new_case "${check_host}_check_no_drift"
+  add_host "$check_host"
+  export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=1
+  if run_guard plugin status --check --host "$check_host"; then
+    ok "$check_host status --check exits 0 without drift"
+  else
+    not_ok "$check_host status --check exits 0 without drift"
+  fi
+
+  new_case "${check_host}_check_drift"
+  add_host "$check_host"
+  export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=old
+  if run_guard plugin status --check --host "$check_host"; then
+    not_ok "$check_host status --check exits 1 on version drift"
+  elif [ "$?" -eq 1 ] && grep -q "expected $CLI_VERSION" "$case_dir/out"; then
+    ok "$check_host status --check exits 1 on version drift"
+  else
+    not_ok "$check_host status --check exits 1 on version drift"
+  fi
+
+  new_case "${check_host}_drift_without_check"
+  add_host "$check_host"
+  export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=old
+  if run_guard plugin status --host "$check_host" \
+     && grep -q "expected $CLI_VERSION" "$case_dir/out"; then
+    ok "$check_host status without --check keeps exit 0 on drift"
+  else
+    not_ok "$check_host status without --check keeps exit 0 on drift"
+  fi
+done
+
+new_case claude_check_marketplace_drift
+add_host claude
+export AG_PLUGIN_TEST_MARKETPLACE=old AG_PLUGIN_TEST_INSTALLED=1
+if run_guard plugin status --check --host claude; then
+  not_ok 'Claude status --check exits 1 on marketplace pin drift'
+elif [ "$?" -eq 1 ] && grep -q 'marketplace drift:' "$case_dir/out"; then
+  ok 'Claude status --check exits 1 on marketplace pin drift'
+else
+  not_ok 'Claude status --check exits 1 on marketplace pin drift'
+fi
+
+for check_action in install update uninstall; do
+  new_case "check_rejected_for_$check_action"
+  add_host claude
+  if run_guard plugin "$check_action" --check --host claude; then
+    not_ok "$check_action rejects --check"
+  elif [ "$?" -eq 2 ] && [ ! -s "$case_log" ]; then
+    ok "$check_action rejects --check before calling a host manager"
+  else
+    not_ok "$check_action rejects --check"
+  fi
+done
+
+new_case check_all_mixed_drift
+add_host claude
+add_host codex
+export AG_PLUGIN_TEST_MARKETPLACE=ok AG_PLUGIN_TEST_INSTALLED=old
+if run_guard plugin status --check --host all; then
+  not_ok 'status --check --host all exits 1 when hosts drift'
+elif [ "$?" -eq 1 ] && [ "$(grep -c "expected $CLI_VERSION" "$case_dir/out")" -ge 2 ]; then
+  ok 'status --check --host all reports every host and exits 1 on drift'
+else
+  not_ok 'status --check --host all exits 1 when hosts drift'
 fi
 
 printf 'plugin management: %s passed, %s failed\n' "$pass" "$fail"

@@ -9,7 +9,20 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 PLUGIN_ROOT="$ROOT/plugins/agent-guard"
 GUARD="$PLUGIN_ROOT/bin/agent-guard"
 MOCK_GITLEAKS="$ROOT/tests/fixtures/mock-gitleaks"
+# Keep doctor from querying a real Codex on the developer's PATH.
+export AGENT_GUARD_CODEX_TRUST_CHECK=off
+# A timing record written after the cleanup would keep the case directory.
+unset AGENT_GUARD_HOOK_TIMING
 CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-hook-outcome.XXXXXX") || exit 1
+# A plain path: the audit directory under HOME may hold no link, such as /var
+# on macOS.
+CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P) || exit 1
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE_ROOT/home"
+mkdir -p "$HOME"
+export AG_TEST_CLI="$GUARD" AG_TEST_HOME_ROOT="$CASE_ROOT"
+GUARD="$ROOT/tests/helpers/agent-guard-personal"
 trap 'rm -rf "$CASE_ROOT"' EXIT HUP INT TERM
 
 failed=0
@@ -60,7 +73,7 @@ run_manifest() {
         AGENT_GUARD_GITLEAKS_BIN="$scanner" \
         AGENT_GUARD_INFRA_FAILURE_MODE="$failure_mode" \
         AGENT_GUARD_WARNING_DIR="$CASE_ROOT/warnings-$host-$failure_mode" \
-        sh -c "$command") >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+        "$GUARD" --run sh -c "$command") >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
 }
 
 # setup and doctor have one implementation. Test their actual stderr contract
@@ -287,6 +300,8 @@ JSON
     'git clone -q /tmp/x/a /tmp/x/b && cd /tmp/x/b && git commit -m x	a cd runs after git `clone`' \
     'gh repo clone o/r /tmp/x/c; cd /tmp/x/c && git push	a cd runs after `gh`' \
     'G=~/bin/git; $G push	the command name `$G` is only known at run time' \
+    '"${TOOL:-tool}" x "$(cat /tmp/x/n.md)"	pass text that holds a substitution through the command'"'"'s file option, such as --body-file or --text-file' \
+    'env "${TOOL:-tool}" x	the command a ${NAME:-default} word runs is only known at run time)' \
     'for p in a b; do git -C $p push; done	so quote it'; do
     shell_cmd=${case_line%%"	"*}
     reason=${case_line#*"	"}

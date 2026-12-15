@@ -21,9 +21,12 @@ chmod +x "$CASE/bad-bin/ps"
 # Simulate an absent system utility in a test-only copy, preserving its config.
 mkdir -p "$CASE/unavailable-plugin/bin"
 cp -R "$ROOT/plugins/agent-guard/config" "$CASE/unavailable-plugin/"
-awk '{ sub("/bin/ps -o stat=", "/nonexistent-agent-guard-test/ps -o stat="); print }' \
-  "$GUARD" >"$CASE/unavailable-plugin/bin/agent-guard"
+cp "$GUARD" "$CASE/unavailable-plugin/bin/agent-guard"
 chmod +x "$CASE/unavailable-plugin/bin/agent-guard"
+cp -R "$(dirname -- "$GUARD")/lib" "$CASE/unavailable-plugin/bin/lib"
+# probe_gitleaks is in the gitleaks module; the edit must find its ps call.
+awk '{ n += sub("/bin/ps -o stat=", "/nonexistent-agent-guard-test/ps -o stat="); print } END { if (n != 1) exit 1 }' \
+  "$(dirname -- "$GUARD")/lib/gitleaks.sh" >"$CASE/unavailable-plugin/bin/lib/gitleaks.sh" || exit 1
 cat >"$CASE/gitleaks" <<'SCANNER'
 #!/bin/sh
 [ "$1" = version ] || exit 9
@@ -36,6 +39,10 @@ case "$PROBE_ZOMBIE_MODE" in
 esac
 SCANNER
 chmod +x "$CASE/gitleaks"
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE/home" AG_TEST_HOME_ROOT="$CASE"
+mkdir -p "$HOME"
 pass=0 fail=0
 for mode in ready failed slow unavailable; do
   folder="$CASE/$mode"; mkdir "$folder"
@@ -44,7 +51,8 @@ for mode in ready failed slow unavailable; do
   [ "$mode" != unavailable ] || probe_guard="$CASE/unavailable-plugin/bin/agent-guard"
   env PATH="$probe_path" AGENT_GUARD_LOG_MODE=off AGENT_GUARD_RELEASE_CHECK=off \
     AGENT_GUARD_GITLEAKS_BIN="$CASE/gitleaks" PROBE_ZOMBIE_MODE="$mode" \
-    PROBE_ZOMBIE_CASE="$folder" "$probe_guard" check >"$folder/out" 2>"$folder/err" &
+    PROBE_ZOMBIE_CASE="$folder" AG_TEST_CLI="$probe_guard" "$ROOT/tests/helpers/agent-guard-personal" check \
+    >"$folder/out" 2>"$folder/err" &
   guard_pid=$!
   attempt=0
   while [ ! -s "$folder/parent" ] && [ "$attempt" -lt 100 ]; do

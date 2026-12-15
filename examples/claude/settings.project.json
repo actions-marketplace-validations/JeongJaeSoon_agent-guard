@@ -8,6 +8,7 @@
             "type": "command",
             "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-pre-tool",
             "timeout": 60,
+            "statusMessage": "agent-guard: checking tool call",
             "onFailure": "block"
           }
         ]
@@ -15,12 +16,26 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|mcp__.*)$",
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|REPL|Eval|Poll|mcp__.*)$",
         "hooks": [
           {
             "type": "command",
             "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-post-tool",
-            "timeout": 20
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning tool output"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|REPL|Eval|Poll|mcp__.*)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-post-tool-failure",
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning failed tool output"
           }
         ]
       }
@@ -32,7 +47,8 @@
           {
             "type": "command",
             "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-stop",
-            "timeout": 20
+            "timeout": 20,
+            "statusMessage": "agent-guard: scanning changes"
           }
         ]
       }
@@ -44,7 +60,8 @@
           {
             "type": "command",
             "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-session-start",
-            "timeout": 5
+            "timeout": 5,
+            "statusMessage": "agent-guard: checking setup"
           }
         ]
       }
@@ -56,7 +73,8 @@
           {
             "type": "command",
             "command": "/absolute/path/to/agent-guard/plugins/agent-guard/bin/agent-guard hook-user-prompt",
-            "timeout": 10
+            "timeout": 10,
+            "statusMessage": "agent-guard: scanning prompt"
           }
         ]
       }

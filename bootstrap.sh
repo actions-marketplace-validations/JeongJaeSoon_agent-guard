@@ -10,10 +10,14 @@
 #   AGENT_GUARD_HOME      install destination (default: $HOME/.agent-guard).
 #   AGENT_GUARD_BIN_DIR   directory the agent-guard symlink lives in (default:
 #                         $HOME/.local/bin).
-#   AGENT_GUARD_REPO      override the source repo (default: JeongJaeSoon/agent-guard).
+#   AGENT_GUARD_REPO      test seam, with AG_PLUGIN_TEST_MODE=1: the source repo
+#                         (default: JeongJaeSoon/agent-guard). Fork installs are
+#                         not supported; outside tests it is deprecated.
 #   AGENT_GUARD_COMMAND_WRAPPING
 #                         command wrapping is installed on by default. Set to
-#                         off, false, no, or 0 for a persistent opt-out.
+#                         off, false, no, or 0 for a persistent opt-out. When
+#                         unset, a reinstall or update keeps the choice that an
+#                         earlier setup-shell recorded in the shell rc.
 
 set -eu
 
@@ -26,6 +30,11 @@ prog=agent-guard-bootstrap
 
 info() { printf '%s\n' "$*" >&2; }
 die()  { info "$prog: $*"; exit 2; }
+
+# The warning names the setting, never its value.
+if [ -n "${AGENT_GUARD_REPO:-}" ] && [ "${AG_PLUGIN_TEST_MODE:-0}" != 1 ]; then
+  info "$prog: AGENT_GUARD_REPO is deprecated outside tests (AG_PLUGIN_TEST_MODE=1): it is still used now, but a later release ignores it and installs from the project repository. Fork installs are not supported; agent-guard update already uses the project repository."
+fi
 
 require() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
@@ -86,7 +95,7 @@ validate_payload_layout() {
   if [ -e "$stage/libexec" ]; then
     [ -d "$stage/libexec" ] || die "native payload is not a directory"
     for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
-      x86_64-apple-darwin aarch64-apple-darwin; do
+      aarch64-apple-darwin; do
       name="agent-guard-redact-$target"
       [ -f "$stage/libexec/$name" ] && [ -x "$stage/libexec/$name" ] \
         && [ -f "$stage/libexec/$name.sha256" ] || die "incomplete native payload: $name"
@@ -139,6 +148,30 @@ main() {
     && [ -x "$stage/install.sh" ] || die "expected regular installer not found in archive"
   sh -n "$stage/bin/agent-guard" && sh -n "$stage/install.sh" \
     || die "archive contains invalid shell scripts"
+  for lib_file in "$stage"/bin/lib/*.sh; do
+    [ -e "$lib_file" ] || continue
+    sh -n "$lib_file" || die "archive contains invalid shell scripts"
+  done
+  # The bin/lib files the CLI names on the line after VERSION must come from
+  # this archive, whole and of its release: the merge below would otherwise
+  # keep a same-named file of the installation it replaces.
+  stage_version=$(awk '/^VERSION=/ { sub(/^VERSION=/, ""); print; exit }' "$stage/bin/agent-guard")
+  stage_lib=$(awk '/^VERSION=/ { if ((getline line) > 0) print line; exit }' "$stage/bin/agent-guard")
+  case "$stage_lib" in
+    AG_LIB_FILES=*)
+      stage_lib=${stage_lib#AG_LIB_FILES=}
+      stage_lib=${stage_lib#\'}
+      stage_lib=${stage_lib%\'}
+      case "$stage_lib" in *[!a-z0-9.\ -]*) die "archive names unusable bin/lib files" ;; esac
+      [ -d "$stage/bin/lib" ] && [ ! -L "$stage/bin/lib" ] || die "archive has no bin/lib directory"
+      for lib_name in $stage_lib; do
+        lib_file="$stage/bin/lib/$lib_name"
+        [ -f "$lib_file" ] && [ ! -L "$lib_file" ] \
+          && [ "$(tail -n 1 "$lib_file")" = "AG_LIB_VERSION=$stage_version" ] \
+          || die "archive has no complete bin/lib/$lib_name"
+      done
+      ;;
+  esac
   for policy in gitleaks.toml deny-read-paths.txt deny-bash-patterns.txt; do
     [ -f "$stage/config/$policy" ] && [ ! -L "$stage/config/$policy" ] \
       && [ -r "$stage/config/$policy" ] || die "archive has no regular policy file: $policy"
@@ -158,6 +191,13 @@ main() {
     || die "cannot create installation transaction"
   mkdir "$transaction/next"
   cp -R "$HOME_DIR/." "$transaction/next/" || die "cannot stage existing installation"
+  # Drop the Intel macOS helper of v3.8.2 and earlier before extraction; an
+  # archive that still ships it (a pinned older version) restores it.
+  if [ -d "$transaction/next/libexec" ] && [ ! -L "$transaction/next/libexec" ]; then
+    rm -f "$transaction/next/libexec/agent-guard-redact-x86_64-apple-darwin" \
+      "$transaction/next/libexec/agent-guard-redact-x86_64-apple-darwin.sha256" \
+      || die "cannot remove retired Intel macOS helper"
+  fi
   # Retain tar's replacement semantics for old symlinks, but perform every
   # extraction write in the staged copy, never in the working installation.
   tar -xzf "$tmp/$archive" -C "$transaction/next" || die "installation extraction failed"
@@ -200,7 +240,20 @@ main() {
   "$bin_path" setup || true
   info ""
 
-  case "${AGENT_GUARD_COMMAND_WRAPPING:-on}" in
+  # An explicit value wins. Otherwise ask the installed CLI for the choice an
+  # earlier setup-shell recorded, from the same rc files setup-shell would
+  # rewrite, so an update does not silently undo a persistent opt-out. A payload
+  # without the query (a pinned older release) rejects it, which keeps the
+  # default on as before.
+  wrapping=${AGENT_GUARD_COMMAND_WRAPPING:-}
+  if [ -z "$wrapping" ]; then
+    wrapping=$("$bin_path" setup-shell --print-command-wrapping 2>/dev/null) || wrapping=
+    case "$wrapping" in
+      off) info "$prog: keeping command wrapping off, as recorded by setup-shell (set AGENT_GUARD_COMMAND_WRAPPING=on to turn it back on)" ;;
+      *) wrapping=on ;;
+    esac
+  fi
+  case "$wrapping" in
     0|off|OFF|false|FALSE|no|NO)
       info "$prog: installing shell integration with command wrapping off"
       if ! "$bin_path" setup-shell --no-command-wrapping; then
@@ -217,6 +270,13 @@ main() {
       ;;
   esac
   info ""
+  if [ "$(uname -s):$(uname -m)" = Darwin:x86_64 ]; then
+    info "$prog: NOTICE: Intel Mac (x86_64) support ended after v3.8.2."
+    info "  Later releases ship no Intel native helper and are not tested on Intel;"
+    info "  redaction uses the shell/jq fallback. To stay on the last supported release:"
+    info "  curl -fsSL https://github.com/${REPO}/releases/latest/download/bootstrap.sh | AGENT_GUARD_VERSION=3.8.2 sh"
+    info ""
+  fi
   info "$prog: done. v${VERSION} installed at $HOME_DIR."
 }
 

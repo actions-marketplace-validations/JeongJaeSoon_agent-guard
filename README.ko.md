@@ -1,4 +1,4 @@
-<!-- translated-from: README.md; source-blob: f5b84578e7b4a21fc467c55f0d61fda258c7b9a7 -->
+<!-- translated-from: README.md; source-blob: e223e5a90adbb6d98a95559972141a85c8027377 -->
 
 <p align="center">
   <a href="https://github.com/JeongJaeSoon/agent-guard/releases"><img src="docs/assets/icon.png" alt="Agent Guard icon" width="128" height="128"></a>
@@ -10,6 +10,7 @@
   <a href="https://github.com/JeongJaeSoon/agent-guard/actions/workflows/ci.yml"><img src="https://github.com/JeongJaeSoon/agent-guard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/JeongJaeSoon/agent-guard/releases/latest"><img src="https://img.shields.io/github/v/release/JeongJaeSoon/agent-guard" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/JeongJaeSoon/agent-guard" alt="MIT license"></a>
+  <a href="https://pickaplugin.com/p/agent-guard"><img src="https://pickaplugin.com/badge/agent-guard.svg" alt="PickAPlugin 에디터 추천"></a>
 </p>
 
 [English](README.md) · 한국어 · [日本語](README.ja.md)
@@ -36,15 +37,19 @@ Agent Guard는 Claude Code, Codex, Git hook, GitHub Actions와 직접 실행하�
 
 | 커밋 주체 | 유출을 막는 방식 |
 | --- | --- |
-| Claude Code 또는 Codex의 에이전트 | 에이전트의 `git commit` 또는 `git push` 실행 전에 스테이징된 추가 줄을 검사하고, 비밀 정보로 보이는 값이 있으면 명령을 차단합니다. 해당 명령의 `--no-verify`와 `--no-gpg-sign`도 거부하므로 에이전트가 플래그로 검사를 끌 수 없습니다. |
+| Claude Code 또는 Codex의 에이전트 | 에이전트의 `git commit` 또는 `git push` 실행 전에 스테이징된 추가 줄을 검사하고, 비밀 정보로 보이는 값이 있으면 명령을 차단합니다. 해당 명령에서 저장소 자체의 Git hook이나 서명을 건너뛰는 옵션도 거부합니다: `--no-verify`, `--no-gpg-sign`, `git commit -n`, 그 약어, 명령에 지정한 `core.hooksPath`. |
 | 사용자 또는 에이전트가 실행하는 모든 로컬 커밋 | [네이티브 pre-commit hook](docs/integrations.md#native-git-hook)을 설치하면 Git이 커밋 대상 전체를 스테이징한 뒤 추가 줄을 검사하며, 탐지되거나 검사를 실행할 수 없으면 커밋을 중단합니다. Git은 `git commit --no-verify`에서 hook을 건너뜁니다. 플러그인은 에이전트의 해당 플래그 사용을 거부하고, 나머지는 CI가 보완합니다. |
 | 누구든 push한 뒤 | [GitHub Action](docs/integrations.md#github-actions)이 실행 대상 push 또는 pull request에서 체크아웃된 파일을 저장소의 추가 방어 계층으로 검사합니다. |
 
-플러그인은 커밋에 포함될 내용을 검사합니다. 인덱스뿐 아니라 `git commit -a`, `--patch`, `git commit <path>` 같은 pathspec, `--include`, `--only`에서 Git이 직접 스테이징하는 추적 파일 변경과 `--interactive`로 추가할 수 있는 미추적 파일도 포함합니다. `git commit $FLAGS`처럼 인자가 실행 시점에 결정되거나 같은 명령이 먼저 `git add`를 실행하면, 추적 파일의 모든 변경과 미추적 파일을 검사합니다. `git add -f`로 추가하는 무시 파일도 포함합니다. `bash -c`, `sh -c`, here-string, `env -S`, `eval`에 전달한 shell 코드도 명령 자체처럼 검사합니다. Git alias가 확장하는 명령은 해당 실행이 읽을 설정에서 가져와 검사합니다. 코드, Git 하위 명령, alias 또는 작업 디렉터리가 실행 시점에만 결정되면 커밋 대상을 판단할 수 없으므로 아래 인프라 정책을 적용합니다. `!` shell alias, `help.autoCorrect`가 실행할 수 있는 추정 명령, 같은 명령의 앞부분에서 변경했을 수 있는 alias도 여기에 해당합니다.
+플러그인은 커밋에 포함될 내용을 검사합니다. 인덱스뿐 아니라 `git commit -a`, `--patch`, `git commit <path>` 같은 pathspec, `--include`, `--only`에서 Git이 직접 스테이징하는 추적 파일 변경과 `--interactive`로 추가할 수 있는 미추적 파일도 포함합니다. `git commit $FLAGS`처럼 인자가 실행 시점에 결정되거나 같은 명령이 먼저 `git add`를 실행하면, 추적 파일의 모든 변경과 미추적 파일을 검사합니다. `git add -f`로 추가하는 무시 파일도 포함합니다. `bash -c`, `sh -c`, here-string, `env -S`, `eval`에 전달한 shell 코드도 명령 자체처럼 검사합니다. Git alias가 확장하는 명령은 해당 실행이 읽을 설정에서 가져와 검사합니다. 코드, Git 하위 명령, alias 또는 작업 디렉터리가 실행 시점에만 결정되면 커밋 대상을 판단할 수 없으므로 아래 인프라 정책을 적용합니다. `!` shell alias, `help.autoCorrect`가 실행할 수 있는 추정 명령, 같은 명령의 앞부분에서 변경했을 수 있는 alias도 여기에 해당합니다. `timeout`, `sudo`, `doas`, `env`, `nice`, `nohup`, `stdbuf`, `flock`, `xargs` 같은 흔한 wrapper 뒤의 git은 git 명령까지 따라가 검사합니다. `find -exec`, `ssh host git push`, `watch`, `su -c`, `fish -c`처럼 플러그인이 따라가지 않는 명령 뒤의 commit이나 push도 `--no-verify`는 거부하며, 그 밖에는 인프라 정책을 적용합니다. open 정책에서도 hook이 실행되는 디렉터리의 스테이징된 변경은 검사합니다. `ssh host 'git push'`처럼 그런 명령의 따옴표로 묶은 인자 하나 안에 든 git 명령은 보지 못합니다.
 
 플러그인은 명령이 시작될 때의 파일을 검사합니다. 같은 명령의 앞부분에서 파일을 쓰거나 다른 저장소로 이동하면 그 결과를 보지 못하므로 네이티브 hook도 설치하세요. push 검사는 이미 존재하는 커밋 대신 스테이징된 내용을 확인합니다. 이 hook 밖에서 커밋된 비밀 정보는 체크아웃된 트리에 남아 있는 동안 CI가 탐지합니다.
 
-검사를 실행하지 못한 상태를 정상으로 취급하지 않습니다. Claude Code와 Codex 플러그인의 기본 동작은 보호 수준 저하를 경고한 뒤 명령을 계속 실행하는 것이며, `AGENT_GUARD_INFRA_FAILURE_MODE=closed`를 설정하면 차단합니다([설정](docs/configuration.md) 참고). 네이티브 hook과 Action은 이 설정과 무관하게 검사를 실행할 수 없으면 실패합니다. Claude Code 2.1.295 이상에서는 검사 결정 전에 hook이 시간 초과되거나 비정상 종료되어도 두 모드 모두 도구 호출을 차단합니다.
+검사를 실행하지 못한 상태를 정상으로 취급하지 않습니다. Claude Code와 Codex 플러그인은 비밀 스캔을 실행하지 못하면 기본으로 차단합니다. 도구 호출이나 프롬프트를 거부하면서 무엇이 실패했고 어떻게 고치는지 알려 주며, Claude Code의 `PostToolUse` hook은 검사하지 못한 출력도 내보내지 않습니다. 검사하지 않은 글이 에이전트에 닿으면 되돌릴 수 없기 때문입니다. `AGENT_GUARD_INFRA_FAILURE_MODE=open`을 설정하면 차단하는 대신 경고하고 계속 실행합니다. 경고는 무엇이 없는지 알려 주고, 문제가 계속되는 동안 10분마다 다시 나옵니다([설정](docs/configuration.md) 참고). `open`에서 gitleaks나 그 설정 파일만 없을 때는 PreToolUse의 보호 경로 검사와 deny 패턴 검사를 계속 실행하고 그 비밀 스캔만 건너뜁니다. 다른 hook은 검사 없이 통과합니다. 디렉터리를 알아낼 수 없는 `git commit`처럼 비밀 스캔 누락이 아닌 인프라 장애는 기본으로 여전히 경고하고 계속 실행합니다. 네이티브 hook과 Action은 이 설정과 무관하게 검사를 실행할 수 없으면 실패합니다. Claude Code 2.1.295 이상에서는 검사 결정 전에 hook이 시간 초과되거나 비정상 종료되어도 두 모드 모두 도구 호출을 차단합니다.
+
+출력 마스킹은 자격 증명처럼 보이는 키 이름만으로는 가리지 않습니다. diff의 `credential: CredentialSchema,` 줄처럼 값이 필드 이름을 되풀이하는 식별자이면 그대로 보입니다. 따옴표 문자열이나 `password=hunter2` 같은 맨 값은 계속 가립니다. 이런 식별자도 가리려면 `AGENT_GUARD_KEY_NAME_REDACT=on`을 설정하세요([설정](docs/configuration.md#output-and-prompt-handling), 영어).
+
+리뷰로 표시된 세션(환경에 `AGENT_GUARD_SESSION_ROLE=review`가 있거나, 타입 이름에 review가 들어간 Claude Code 에이전트)은 다른 세션이 소유한 컨테이너에 들어가지 못합니다. 이런 세션에서는 `$HOME/.config/agent-guard/protected-containers.txt`에 적힌 스택을 가리키는 `docker`, `podman`, `nerdctl` 명령과, 컨테이너 `exec`로 데이터베이스 클라이언트를 실행하는 명령이 거부됩니다. 그 밖의 세션에는 영향이 없습니다([설정](docs/configuration.md#containers-other-sessions-own), 영어).
 
 <a id="choose-your-path"></a>
 
@@ -101,7 +106,7 @@ agent-guard logs export --output agent-guard-support.jsonl
 
 릴리스 아카이브와 Homebrew 패키지는 체크섬 검증과 셸 복귀를 갖춘 사전 빌드 Rust 문자열 치환기를 사용합니다. Rust는 실행 의존성이 아니며 탐지·정책·호스트 어댑터는 셸에 남습니다. Git marketplace 플러그인은 소스로만 배포합니다. 플랫폼 조건, 명시적 셸 선택과 사전 빌드 치환기 사용은 [설치 안내](docs/installation.ko.md)를 참고하세요.
 
-지원 플랫폼은 x64·arm64의 macOS와 Linux입니다. 실행 의존성은 `sh`, `awk`, `git`, `jq`, gitleaks 8.30 이상입니다. 현재 Windows는 지원하지 않습니다. gitleaks 버전 확인을 별도 프로세스 그룹에서 실행하려면 Linux `util-linux`의 `setsid` 또는 Perl 중 하나도 필요합니다. `agent-guard doctor`는 격리 도구가 없으면 플랫폼별 설치 명령을 표시합니다.
+지원 플랫폼은 arm64(Apple silicon)의 macOS와 x64·arm64의 Linux입니다. Intel Mac(x86_64)은 지원하지 않습니다. 릴리스는 Intel용 네이티브 helper를 배포하지 않으며 Intel에서 검사하지 않습니다. 이미 설치한 Intel 환경은 셸/jq 복귀로 계속 동작합니다. 실행 의존성은 `sh`, `awk`, `git`, `jq`, gitleaks 8.30 이상입니다. 현재 Windows는 지원하지 않습니다. gitleaks 버전 확인을 별도 프로세스 그룹에서 실행하려면 Linux `util-linux`의 `setsid` 또는 Perl 중 하나도 필요합니다. `agent-guard doctor`는 격리 도구가 없으면 플랫폼별 설치 명령을 표시합니다.
 
 기본 처리는 로컬에서 일시적으로 이루어집니다. 엔드포인트를 사용하는 PII 제공자를 활성화하기 전에 [개인정보 처리](PRIVACY.md)를 읽으세요. 책임 있는 취약점 제보는 [보안 정책](SECURITY.md), 안전한 문제 보고는 [지원 안내](SUPPORT.md)를 참고하세요.
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Source text that merely names a runtime environment object (`process.env.X`,
-# `import.meta.env`, `Bun.env`, `Deno.env`) or a jq field (`"\(.key)"`) is not a
-# protected-file read. The hook-only checks are never executed. Controls: a file
+# `import.meta.env`, `Bun.env`, `Deno.env`), a jq field (`"\(.key)"`) or a jq env
+# member (`env.HOME`) is not a protected-file read. The hook-only checks are never executed. Controls: a file
 # that really has the runtime-global name, a path-shaped name and the plain
 # protected files must stay blocked, and the leak control proves the harness can
 # see a canary when the same text is a file operand.
@@ -12,6 +12,12 @@ CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-runtime-global.XXXXXX") || exit 1
 trap 'rm -rf "$CASE"' 0 HUP INT TERM
 export AGENT_GUARD_LOG_MODE=off AGENT_GUARD_RELEASE_CHECK=off
 export AGENT_GUARD_GITLEAKS_BIN="$ROOT/tests/fixtures/mock-gitleaks"
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE/home"
+mkdir -p "$HOME"
+export AG_TEST_CLI="$BIN" AG_TEST_HOME_ROOT="$CASE"
+BIN="$ROOT/tests/helpers/agent-guard-personal"
 canary=agcanary$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
 
 # W holds no runtime-global-named file; X holds one of each name; Y has them
@@ -85,6 +91,74 @@ EOF
 cat Bun.env.x"
 check 2 "$W" "cat process.env.PORT"
 check 2 "$W" "echo process.env.PORT"
+
+# The body of a heredoc that is an interpreter's program is program text.
+check 0 "$W" "node <<'EOF'
+console.log(process.env.ROUTE)
+EOF"
+check 0 "$W" "node - <<EOF
+const r = process.env.ROUTE ?? 'home';
+console.log(r, process.env['PORT'])
+EOF"
+check 0 "$W" "bun run - <<'EOF'
+console.log(Bun.env.PORT, import.meta.env.DEV)
+EOF"
+check 0 "$W" "deno run - <<-'EOF'
+	console.log(Deno.env.get('HOME'))
+	EOF
+ls"
+check 0 "$W" "python3 - <<'EOF'
+print(1 if process.env.ROUTE else 0)
+EOF"
+# Controls: a real file of that name, a quoted or path-shaped name in the body,
+# a whole-environment dump, a body that runs a substitution, a heredoc that is
+# not the program of an interpreter alone on its line, and any name outside
+# the body stay blocked.
+check 2 "$X" "node <<'EOF'
+console.log(process.env.local)
+EOF"
+check 2 "$W" "node <<'EOF'
+require('fs').readFileSync('process.env.local')
+EOF"
+check 2 "$W" "node <<'EOF'
+require('fs').readFileSync('/tmp/x/ process.env.ROUTE', 'utf8')
+EOF"
+check 2 "$W" "node <<'EOF'
+const p = \`/tmp/x/ process.env.ROUTE\`
+EOF"
+check 2 "$W" "node <<'EOF'
+// it's process.env.ROUTE
+EOF"
+check 2 "$W" "node <<'EOF'
+/\"/; require('fs').readFileSync(\"/tmp/x/ process.env.PORT\"); /\"/
+EOF"
+check 2 "$W" "node <<'EOF'
+require('fs').readFileSync('./process.env.local')
+EOF"
+check 2 "$W" "node <<'EOF'
+console.log(JSON.stringify(process.env))
+EOF"
+check 2 "$W" "node <<EOF
+console.log(process.env.A, \"\$(cat process.env.B)\")
+EOF"
+check 2 "$W" "node app.js <<'EOF'
+process.env.PORT
+EOF"
+check 2 "$W" "node <<'EOF' > out.js
+console.log(process.env.PORT)
+EOF"
+check 2 "$W" "cat <<'EOF' | sh
+cat process.env.PORT
+EOF"
+check 2 "$W" "node <<'EOF'
+console.log(process.env.PORT)
+EOF
+cat process.env.PORT"
+check 2 "$W" "cat process.env.PORT; node <<'EOF'
+console.log(process.env.PORT)
+EOF"
+check 2 "$W" "node <<'EOF'
+console.log(process.env.PORT)"
 check 0 "$W" "node -e 'console.log(process.env[\"NODE_ENV\"])'"
 check 0 "$W" "bun -e 'console.log(Bun.env.PORT)'"
 check 0 "$W" "deno eval 'console.log(Deno.env.get(\"HOME\"))'"
@@ -120,6 +194,112 @@ check 0 "$W" "command node -e 'console.log(process.env.PORT)'"
 check 0 "$W" "jq -r 'to_entries[] | \"\\(.key) \\(.value)\"' data.json"
 check 0 "$W" "jq -c '.[] | \"k=\\(.key)\"' data.json"
 check 0 "$W" "jq -r '.a | tostring | \"\\(.) \\(.key)\"' data.json"
+
+# A jq env member names an environment variable. Run each allowed filter next
+# to a file of the same name: jq must print the variable, never the file.
+E="$CASE/e"
+mkdir -p "$E"
+printf '%s\n' "$canary" >"$E/env.HOME"
+for f in "env.HOME" "{v: env.HOME}" "\"\\(env.HOME)/x\""; do
+  check 0 "$E" "jq -nc '$f'"
+  out=$(cd "$E" && HOME=/agent-guard-home jq -nc "$f" 2>&1)
+  case "$out" in
+    *"$canary"*) bad "jq env member read the file: $f" ;;
+    *agent-guard-home*) ok "jq env member prints the variable: $f" ;;
+    *) bad "jq env member output unexpected: $f: $out" ;;
+  esac
+done
+check 2 "$E" "jq -R . env.HOME"
+check 2 "$E" "jq -n 'env.HOME' env.HOME"
+check 2 "$E" "jq -n --rawfile s env.HOME '\$s'"
+# The whole environment stays behind its own deny pattern.
+check 2 "$E" "jq -n env"
+leak=$(cd "$E" && jq -R . env.HOME 2>/dev/null)
+case "$leak" in
+  *"$canary"*) ok "leak control: jq reading the env-named file shows the canary" ;;
+  *) bad "leak control: jq canary missing" ;;
+esac
+
+# The same member in a jq that the field-name rewrite cannot read in full: in
+# a command substitution, a function body, a filter over several lines, after
+# an assignment or a sourced script. It passes where no env-named file exists
+# (W), and run next to one (E) it still prints the variable, never the file.
+printf ':\n' >"$E/lib.sh"
+jqe_sub='x=$(jq -nc --arg m "$1" '\''{m: $m, t: env.HOME}'\''); printf "%s\n" "$x"'
+jqe_dq='x="$(jq -nc '\''env.HOME'\'')"; printf "%s\n" "$x"'
+jqe_lines='jq -nc '\''{m: 1,
+  t: env.HOME}'\'''
+jqe_assign='LC_ALL=C jq -nc '\''env.HOME'\'''
+jqe_fn='. ./lib.sh
+send() {
+  out=$(jq -nc --arg m "$1" '\''{m: $m, t: env.HOME}'\'')
+  printf "%s\n" "$out"
+}
+send a
+sleep 0
+send b'
+jqe_forms='x=$(jq -nc '\''[env["HOME"], $ENV.HOME, $ENV["HOME"], env.HOME]'\''); printf "%s\n" "$x"'
+for c in "$jqe_sub" "$jqe_dq" "$jqe_lines" "$jqe_assign" "$jqe_fn" "$jqe_forms"; do
+  check 0 "$W" "$c"
+  check 2 "$E" "$c"
+  out=$(cd "$E" && HOME=/agent-guard-home sh -c "$c" 2>&1)
+  case "$out" in
+    *"$canary"*) bad "jq env member read the file: $c" ;;
+    *agent-guard-home*) ok "jq env member prints the variable: $c" ;;
+    *) bad "jq env member output unexpected: $c: $out" ;;
+  esac
+done
+# A file named like the member, in any case, or one where a static cd lands,
+# keeps the block; so does a cd the text cannot resolve.
+U="$CASE/u" V="$CASE/v"
+mkdir -p "$U" "$V/sub" "$V/other"
+printf '%s\n' "$canary" >"$U/ENV.Home"
+printf '%s\n' "$canary" >"$V/sub/env.HOME"
+check 2 "$U" "$jqe_sub"
+check 0 "$V" "cd ./other; f() { jq -nc 'env.HOME'; }"
+check 2 "$V" "cd ./sub; f() { jq -nc 'env.HOME'; }"
+check 2 "$V" "cd \"\$D\"; f() { jq -nc 'env.HOME'; }"
+# A real env file as an input operand or an option value, a filter that a
+# -f option turns into a file, and the name outside the filter stay blocked
+# where no such file exists yet.
+for c in \
+  'x=$(jq -R . env.HOME)' \
+  "x=\$(jq -n 'env.HOME' env.HOME)" \
+  "x=\$(jq -n 'env.HOME' < env.HOME)" \
+  "x=\$(jq -n --rawfile s env.HOME 'env.HOME')" \
+  "x=\$(jq -n --slurpfile s env.HOME 'env.HOME')" \
+  "x=\$(jq -n --argfile s env.HOME 'env.HOME')" \
+  "x=\$(jq -n -f env.HOME)" \
+  "x=\$(jq -n --from-file env.HOME)" \
+  "x=\$(jq -n 'env.HOME' -f prog.jq)" \
+  "x=\$(jq -nf 'env.HOME')" \
+  "x=\$(jq -n 'env.HOME'); cat env.HOME" \
+  "f() { jq -n 'env.HOME'; cat 'env.HOME'; }" \
+  "x=\$(jq -n 'import \"env.HOME\" as e; e')" \
+  "x=\$(jq -n 'x/env.HOME')"; do
+  check 2 "$W" "$c"
+done
+# A word that may put another jq in its place, or move the filter, keeps it.
+for c in \
+  "jq() { cat \"\$@\"; }; x=\$(jq 'env.HOME')" \
+  "alias jq=cat; x=\$(jq 'env.HOME')" \
+  "hash -p /bin/cat jq; x=\$(jq 'env.HOME')" \
+  "x=\$(PATH=. jq -n 'env.HOME')" \
+  "x=\$(./jq -n 'env.HOME')" \
+  "x=\$(xargs jq -n 'env.HOME')" \
+  "eval \"x=\\\$(jq -n 'env.HOME')\"" \
+  "x=\$(jq -n \"\$F\" 'env.HOME')" \
+  "x=\$(jq -n \$F 'env.HOME')" \
+  "x=\$(jq -n 'env.HOME' \"\$F\")" \
+  "x=\$(jq -n 'env.HOME' *)" \
+  "x=\$(jq -n \"env.\$N\")"; do
+  check 2 "$W" "$c"
+done
+leak=$(cd "$V/sub" && sh -c 'x=$(jq -R . env.HOME); printf "%s\n" "$x"' 2>/dev/null)
+case "$leak" in
+  *"$canary"*) ok "leak control: jq in a substitution reading the env-named file shows the canary" ;;
+  *) bad "leak control: jq substitution canary missing" ;;
+esac
 
 # The same text is a read when it names a file that exists here.
 check 2 "$X" "cat process.env"

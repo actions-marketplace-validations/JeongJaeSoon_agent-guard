@@ -8,6 +8,7 @@
   <a href="https://github.com/JeongJaeSoon/agent-guard/actions/workflows/ci.yml"><img src="https://github.com/JeongJaeSoon/agent-guard/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/JeongJaeSoon/agent-guard/releases/latest"><img src="https://img.shields.io/github/v/release/JeongJaeSoon/agent-guard" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/JeongJaeSoon/agent-guard" alt="MIT license"></a>
+  <a href="https://pickaplugin.com/p/agent-guard"><img src="https://pickaplugin.com/badge/agent-guard.svg" alt="Editor’s pick on PickAPlugin"></a>
 </p>
 
 English · [한국어](README.ko.md) · [日本語](README.ja.md)
@@ -39,7 +40,7 @@ with CI behind it as a backstop:
 
 | Who commits | What stops the leak |
 | --- | --- |
-| An agent in Claude Code or Codex | Before the agent's `git commit` or `git push` runs, the plugin scans the staged added lines and blocks the command on a secret-like value. It also refuses `--no-verify` and `--no-gpg-sign` on those commands, so the agent cannot switch the check off with a flag. |
+| An agent in Claude Code or Codex | Before the agent's `git commit` or `git push` runs, the plugin scans the staged added lines and blocks the command on a secret-like value. It also refuses the options that skip the repository's own Git hooks or signing on those commands: `--no-verify`, `--no-gpg-sign`, `git commit -n`, their abbreviations, and a `core.hooksPath` set for the command. |
 | Any local commit, yours or an agent's | Once installed, the [native pre-commit hook](docs/integrations.md#native-git-hook) scans the staged added lines after Git has staged everything the commit will include, and aborts the commit on a finding or when the scan cannot run. Git skips it for `git commit --no-verify`; the plugin refuses that flag for agents, and CI covers the rest. |
 | Anyone, after a push | The [GitHub Action](docs/integrations.md#github-actions) scans the checked-out files of each push or pull request it runs on, as the repository backstop. |
 
@@ -57,6 +58,13 @@ alias, or the working directory is only known at run time, the plugin cannot
 tell what the command commits, and the infrastructure policy below decides.
 That includes a `!` shell alias, a guess `help.autoCorrect` may run, and an
 alias that an earlier part of the same command line may have changed.
+Git behind common wrappers such as `timeout`, `sudo`, `doas`, `env`, `nice`,
+`nohup`, `stdbuf`, `flock`, or `xargs` is followed to the git command. A commit
+or push behind a command the plugin does not follow, such as `find -exec`,
+`ssh host git push`, `watch`, `su -c`, or `fish -c`, still has `--no-verify`
+refused, and otherwise goes to the infrastructure policy; the open policy still
+scans the staged changes of the directory the hook runs in. A git command inside one
+quoted argument of such a command, as in `ssh host 'git push'`, is not seen.
 
 The plugin scans the files as they are when the command starts. If an earlier
 part of the same command writes a file, or changes into another repository,
@@ -66,12 +74,37 @@ committed outside these hooks is caught by CI while it is still in the
 checked-out tree.
 
 A scan that could not run is not treated as clean. In the Claude Code and Codex
-plugins, the default warns that protection is degraded and lets the command
-continue, and `AGENT_GUARD_INFRA_FAILURE_MODE=closed` blocks it instead (see
-[Configuration](docs/configuration.md)). The native hook and the Action fail on
-an unavailable scan regardless of that setting. A Claude Code check that times
+plugins, a secret scan that could not run blocks by default: the tool call or
+prompt is refused with what failed and how to fix it, and a Claude Code
+`PostToolUse` hook also withholds the output it could not check, because
+unscanned text that reaches the agent cannot be taken back.
+`AGENT_GUARD_INFRA_FAILURE_MODE=open` warns and continues instead; the warning
+names what is missing and repeats every 10 minutes while the problem lasts (see
+[Configuration](docs/configuration.md)). Under `open`, when only gitleaks or
+its config is unavailable, the PreToolUse protected-path and deny-pattern
+checks still run and only their secret scan is skipped; the other hooks pass
+without their checks. Infrastructure failures that are not a missing secret
+scan, such as a `git commit` whose directory cannot be resolved, still warn
+and continue by default. The native hook and the Action fail on an
+unavailable scan regardless of that setting. A Claude Code check that times
 out or crashes before it decides blocks the tool call in either mode (Claude
 Code 2.1.295 and later).
+
+Output masking does not mask on a credential-like key name alone. A field
+whose value is an identifier that repeats the field name, as in a diff line
+`credential: CredentialSchema,`, stays readable; a quoted string or a bare
+value such as `password=hunter2` is still masked. Set
+`AGENT_GUARD_KEY_NAME_REDACT=on` to mask those identifiers as well (see
+[Configuration](docs/configuration.md#output-and-prompt-handling)).
+
+A session marked as a review (`AGENT_GUARD_SESSION_ROLE=review` in its
+environment, or a Claude Code agent whose type names a review) is kept out of
+containers that other sessions own. There, a `docker`, `podman` or `nerdctl`
+command that names a stack listed in
+`$HOME/.config/agent-guard/protected-containers.txt`, or that runs a database
+client through a container `exec`, is refused. Any other session is not
+affected (see
+[Configuration](docs/configuration.md#containers-other-sessions-own)).
 
 ## Choose your path
 
@@ -124,7 +157,10 @@ provide `agent-guard` on `PATH`. See [Support](SUPPORT.md) for what to submit.
 
 ## Requirements and scope
 
-Supported platforms are macOS and Linux on x64 and arm64. Runtime dependencies
+Supported platforms are macOS on arm64 (Apple silicon) and Linux on x64 and
+arm64. Intel Mac (x86_64) is not supported: releases ship no Intel native
+helper and are not tested on Intel, so an existing Intel install keeps working
+through the shell/jq fallback. Runtime dependencies
 are `sh`, `awk`, `git`, `jq`, and gitleaks 8.30 or newer. Windows is not
 currently supported. One of `setsid` (from `util-linux` on Linux) or Perl is
 also required to run the gitleaks version probe in its own process group.

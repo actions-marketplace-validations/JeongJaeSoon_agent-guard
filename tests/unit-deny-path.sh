@@ -7,9 +7,9 @@ CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-unit-deny-path.XXXXXX")
 trap 'rm -rf "$CASE"' 0
 sh "$ROOT/tests/helpers/extract-functions.sh" "$SOURCE" "$CASE" \
   deny_path_char_hex_pattern deny_path_shell_expansion_char_pattern deny_path_pin_char_pattern \
-  jq_filter_without_field_names
+  jq_filter_without_field_names sed_script_without_regex perl_script_without_regex awk_program_without_regex
 for function in deny_path_char_hex_pattern deny_path_shell_expansion_char_pattern deny_path_pin_char_pattern \
-  jq_filter_without_field_names; do
+  jq_filter_without_field_names sed_script_without_regex perl_script_without_regex awk_program_without_regex; do
   . "$CASE/$function.sh"
 done
 pass=0 fail=0
@@ -152,15 +152,268 @@ done <<'CASES'
 select(.key|test("^AG_"))	select(.|test("^AG_"))
 .[] | {name: .name, key: .key}	.[] | {name: ., key: .}
 .items[0].key, .meta?.key	.[0]., .?.
-env.AWS_REGION	env.AWS_REGION
-$ENV.HOME	$ENV.HOME
-$x.key	$x.key
+env.AWS_REGION	env
+{v: env.HOME}	{v: env}
+"\(env.HOME)/x"	"\(env)/x"
+myenv.HOME	myenv.HOME
+$env.HOME	$env
+"env.HOME"	"env.HOME"
+$ENV.HOME	$ENV
+$x.key	$x
+to_entries[] as $e | $e.key	to_entries[] as $e | $e
+"\($e.key)" | $e .key	"\($e)" | $e .
+$e[0].key	$e[0].
 "server.key"	"server.key"
 ..key	..key
 .	.
-import ".env" as $x; $x.key	import ".env" as $x; $x.key
+import ".env" as $x; $x.key	import ".env" as $x; $x
 "\(.key) \"q\" .key" | .key	"\(.) \"q\" .key" | .
 .a # "x" .key	. # "x" .key
 CASES
+# A comment in an interpolation can hide its ")"; the filter stays unchanged.
+filter='"\(1 # ) "
+)env.local" | .key'
+actual=$(jq_filter_without_field_names "$filter" 2>"$CASE/err")
+if [ "$actual" = "$filter" ] && [ ! -s "$CASE/err" ]; then
+  ok "jq filter field names: a comment in an interpolation"
+else
+  bad "jq filter field names: a comment in an interpolation (got $actual)"
+fi
+# With env as $2 only a read of one named variable changes; any other use of
+# env or $ENV keeps the whole filter.
+while IFS=$tab read -r filter expected; do
+  actual=$(jq_filter_without_field_names "$filter" env 2>"$CASE/err")
+  if [ "$actual" = "$expected" ] && [ ! -s "$CASE/err" ]; then
+    ok "jq filter env members: $filter"
+  else
+    bad "jq filter env members: $filter (got $actual)"
+  fi
+done <<'CASES'
+env.HOME	env
+{m: $m, t: env.WERFT_TURN}	{m: $m, t: env}
+.a.key, env.HOME	.a.key, env
+"\(env.HOME)/x"	"\(env)/x"
+env["HOME"], $ENV.HOME, $ENV["HOME"]	env["HOME"], $ENV.HOME, $ENV["HOME"]
+env.HOME.x	env.HOME.x
+x/env.HOME	x/env.HOME
+~env.HOME	~env.HOME
+myenv.HOME	myenv.HOME
+$env.HOME	$env.HOME
+.env.HOME	.env.HOME
+"env.HOME"	"env.HOME"
+import "env.HOME" as e; env.A	import "env.HOME" as e; env
+env.A # env.B	env # env.B
+{a: env.HOME, b: env}	{a: env.HOME, b: env}
+env.HOME, $ENV	env.HOME, $ENV
+env.HOME, $ENV | keys	env.HOME, $ENV | keys
+env.HOME, env[$k]	env.HOME, env[$k]
+env.HOME, $ENV[]	env.HOME, $ENV[]
+"\(env)" + env.HOME	"\(env)" + env.HOME
+{env: env.HOME}	{env: env.HOME}
+CASES
+# `!` marks a script that must be refused and printed as nothing.
+while IFS=$tab read -r script expected; do
+  status=0
+  actual=$(sed_script_without_regex "$script" 2>"$CASE/err") || status=$?
+  if [ "$expected" = '!' ]; then
+    if [ "$status" -ne 0 ] && [ -z "$actual" ]; then
+      ok "sed script refused: $script"
+    else
+      bad "sed script refused: $script (got $actual)"
+    fi
+  elif [ "$status" -eq 0 ] && [ "$actual" = "$expected" ] && [ ! -s "$CASE/err" ]; then
+    ok "sed script regex removed: $script"
+  else
+    bad "sed script regex removed: $script (got $status $actual)"
+  fi
+done <<'CASES'
+s/a/b/	s//b/
+s/^d2-gate\t[^\t]*\t//	s///
+s/^([^\t]*)\t[^\t]*\t[^ ]+ /\1 | /	s//\1 | /
+s|a/b|c|g	s||c|g
+s/x\/y/z/2p	s//z/2p
+s/a/b/; s/[[:space:]]*$//g	s//b/;s///g
+s/[]x]*//	s///
+s/[^]x]*//I	s///I
+s/a/\//	s//\//
+s/a/b/w out	!
+s/a/b/e	!
+r x	!
+p	p
+/a/s/b/c/	//s//c/
+s/a/b/;p	s//b/;p
+1,50p	1,50p
+/secrets.json/,+5p	//,+5p
+/a/,/b/d	//,//d
+$=	$=
+/a/w out	!
+/a/r x	!
+/a/!d	!
+/a/I p	!
+1,	!
+/[/]/p	!
+/a	!
+s/[/]//	!
+s/[\]]//	!
+s/[[:/:]]//	!
+s/[a//	!
+s/a	!
+s/a/b	!
+sxaxbx	!
+CASES
+nl='
+'
+status=0
+sed_script_without_regex "s/a/b/${nl}p" >/dev/null 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then ok "sed script refused: a newline"; else bad "sed script refused: a newline"; fi
+# The program of awk: each regex literal loses its text; a `/` after an operand
+# may be a division and stays. '!' marks a program that must be refused.
+while IFS=$tab read -r program expected; do
+  status=0
+  actual=$(awk_program_without_regex "$program" 2>"$CASE/err") || status=$?
+  if [ "$expected" = '!' ]; then
+    if [ "$status" -ne 0 ] && [ -z "$actual" ]; then
+      ok "awk program refused: $program"
+    else
+      bad "awk program refused: $program (got $actual)"
+    fi
+  elif [ "$status" -eq 0 ] && [ "$actual" = "$expected" ] && [ ! -s "$CASE/err" ]; then
+    ok "awk program regex removed: $program"
+  else
+    bad "awk program regex removed: $program (got $status $actual)"
+  fi
+done <<'CASES'
+/a/	//
+/terraform\.rc|credentials/ {print NR": "$0}	// {print NR": "$0}
+/blocked/ && /terraform.rc/	// && //
+$1 ~ /a\/b/ || !/c/	$1 ~ // || !//
+sub(/[0-9]+/, "n"); gsub(/[[:space:]]/, "")	sub(//, "n"); gsub(//, "")
+{ n = $1 / 2 } /x/ { print n }	{ n = $1 / 2 } // { print n }
+{ x = a / b / c }	{ x = a / b / c }
+{ i++ / 2; getline l < "f" } /x/	{ i++ / 2; getline l < "f" } //
+print "/a/", /b/	print "/a/", //
+{ f = "(/x/)" }	{ f = "(/x/)" }
+/x/ { while ((getline l < "secrets.json") > 0) print l }	// { while ((getline l < "secrets.json") > 0) print l }
+# /a/ stays	# /a/ stays
+/[]/]/	!
+/[/]/	!
+/[a\]]/	!
+/[[:/:]]/	!
+/a	!
+"a	!
+CASES
+for where in regex string continuation; do
+  case $where in
+    regex) program="/a${nl}b/" ;;
+    string) program="\"a${nl}b\"" ;;
+    continuation) program="/a/ \\${nl}{ print }" ;;
+  esac
+  status=0
+  awk_program_without_regex "$program" >/dev/null 2>&1 || status=$?
+  if [ "$status" -ne 0 ]; then ok "awk program refused: a newline in a $where"; else bad "awk program refused: a newline in a $where"; fi
+done
+# The program of perl -pe or -ne. '!' marks one that must be refused: only s
+# statements with a fixed delimiter, no code and no interpolation qualify.
+while IFS=$tab read -r script expected; do
+  status=0
+  actual=$(perl_script_without_regex "$script" 2>"$CASE/err") || status=$?
+  if [ "$expected" = '!' ]; then
+    if [ "$status" -ne 0 ] && [ -z "$actual" ]; then
+      ok "perl program refused: $script"
+    else
+      bad "perl program refused: $script (got $actual)"
+    fi
+  elif [ "$status" -eq 0 ] && [ "$actual" = "$expected" ] && [ ! -s "$CASE/err" ]; then
+    ok "perl program regex removed: $script"
+  else
+    bad "perl program regex removed: $script (got $status $actual)"
+  fi
+done <<'CASES'
+s/a/b/	s//b/
+s/\e\[[0-9;?]*[ -\/]*[@-~]//g; s/\e\][^\a]*\a//g; s/\r/\n/g	s///g;s///g;s//\n/g
+ s/a/b/ ; s/c/d/gi ;	s//b/;s//d/gi;
+s|a/b|c|g	s||c|g
+s#a#b#	s##b#
+s,a$,b,	s,,b,
+s/(a$|b$)c$/d/	s//d/
+s/(a)(b)/$2$1/	s//$2$1/
+s/(a)/\1 $1./msx	s//\1 $1./msx
+s/(a)(b)/\2\1/	s//\2\1/
+s/a/server.key/	s//server.key/
+s/a\/b/c\/d/	s//c\/d/
+s/a/b\$x/	s//b\$x/
+s/a/b/e	!
+s/a/b/ee	!
+s/a/b/ge	!
+s/a/b/r	!
+s/a(?{ print 1 })/b/	!
+s/a(??{ "b" })/c/	!
+s/a(*{ print 1 })/b/	!
+s/$x/b/	!
+s/${x}/b/	!
+s/$ENV{HOME}/b/	!
+s/a$b/c/	!
+s/@x/b/	!
+s/@{[ 1 ]}/b/	!
+s/a@$x/b/	!
+s/a/$x/	!
+s/a/${\ 1}/	!
+s/a/$&/	!
+s/a/$10/	!
+s/a/$1[0]/	!
+s/a/$1{k}/	!
+s/a/$1->[0]/	!
+s/a/$1::x/	!
+s/(a)/\1[0]/	!
+s/(a)/\1{k}/	!
+s/(a)/\1->[0]/	!
+s/(a)/\1::x/	!
+s/a/b$/	!
+s/a/@x/	!
+s/a/@{[ 1 ]}/	!
+s/a/@-/	!
+s/a/`id`/	!
+s/a\c\$x/b/	!
+s/a/b\c\$x/	!
+s/éa/b/	!
+s/a/b/; print	!
+print; s/a/b/	!
+BEGIN { $| = 1 } s/a/b/	!
+s/a/b/; END { print 1 }	!
+s/a/b/ if /c/	!
+s/a/b/ # c	!
+s/a/b/ s/c/d/	!
+open F, "x"; s/a/b/	!
+system("id")	!
+y/a/b/	!
+tr/a/b/	!
+m/a/	!
+s{a}{b}	!
+s(a)(b)	!
+s[a][b]	!
+s<a><b>	!
+s'a'b'	!
+s"a"b"	!
+s@a@b@	!
+s:a:b:	!
+s:a@\:\:x[0]:b:	!
+s:(a):$1\:\:x[0]:	!
+s?a?b?	!
+s /a/b/	!
+sxaxbx	!
+s/a	!
+s/a/b	!
+s/a\/b/	!
+;	!
+CASES
+for script in '' ' ' "s/a/b/${nl}s/c/d/"; do
+  status=0
+  actual=$(perl_script_without_regex "$script" 2>/dev/null) || status=$?
+  if [ "$status" -ne 0 ] && [ -z "$actual" ]; then
+    ok "perl program refused: empty or more than one line"
+  else
+    bad "perl program refused: empty or more than one line (got $actual)"
+  fi
+done
 printf 'passed: %s\nfailed: %s\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

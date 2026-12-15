@@ -6,10 +6,12 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 static GROUPS: [AtomicI32; 128] = [const { AtomicI32::new(0) }; 128];
-extern "C" fn interrupted(signal: i32) {
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_PIPE: AtomicI32 = AtomicI32::new(-1);
+fn kill_groups() {
     for slot in &GROUPS {
         let pid = slot.load(Ordering::Relaxed);
         if pid > 0 {
@@ -18,9 +20,68 @@ extern "C" fn interrupted(signal: i32) {
             }
         }
     }
+}
+extern "C" fn interrupted(signal: i32) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+    kill_groups();
+    // With a directory to remove, only wake its thread: removing files is
+    // not safe in a signal handler. That thread ends the process.
+    let pipe = INTERRUPT_PIPE.load(Ordering::Relaxed);
+    let byte = signal as u8;
+    if pipe >= 0 && unsafe { libc::write(pipe, (&raw const byte).cast(), 1) } == 1 {
+        return;
+    }
     unsafe {
         libc::_exit(128 + signal);
     }
+}
+/// Remove a directory this run made, with whatever a child left unreadable
+/// inside it: only its owner can give the permissions back.
+pub fn remove_tree(path: &Path) -> std::io::Result<()> {
+    fn open(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
+        if !directory {
+            return;
+        }
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+            open(&entry.path());
+        }
+    }
+    open(path);
+    match std::fs::remove_dir_all(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+/// Remove a temporary directory when SIGINT or SIGTERM ends the run, which a
+/// destructor would not: the handler leaves through _exit.
+pub fn remove_on_interrupt(path: PathBuf) -> Result<()> {
+    let mut pipe = [0; 2];
+    ensure(
+        unsafe { libc::pipe(pipe.as_mut_ptr()) } == 0
+            && pipe
+                .iter()
+                .all(|fd| unsafe { libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0),
+        "could not prepare interrupt cleanup",
+    )?;
+    std::thread::spawn(move || {
+        let mut byte = 0u8;
+        if unsafe { libc::read(pipe[0], (&raw mut byte).cast(), 1) } == 1 {
+            // A child started as the signal arrived may still be writing.
+            for _ in 0..40 {
+                kill_groups();
+                if remove_tree(&path).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            unsafe { libc::_exit(128 + i32::from(byte)) };
+        }
+    });
+    INTERRUPT_PIPE.store(pipe[1], Ordering::Relaxed);
+    Ok(())
 }
 pub fn install_interrupt_cleanup() {
     unsafe {
@@ -44,85 +105,43 @@ impl Drop for GroupGuard {
 }
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Env = BTreeMap<String, String>;
+pub struct Subcommand {
+    pub name: &'static str,
+    /// Value options; `None` passes every argument through positionally.
+    pub options: Option<&'static [&'static str]>,
+    pub flags: &'static [&'static str],
+    pub run: fn(&Args) -> Result<()>,
+}
 pub struct Args {
-    pub command: String,
     pub values: Vec<String>,
 }
 impl Args {
-    pub fn new() -> Result<Self> {
+    pub fn new(commands: &'static [Subcommand]) -> Result<(&'static Subcommand, Self)> {
         let mut values: Vec<_> = std::env::args().skip(1).collect();
         if values.is_empty() {
             return Err("a command is required".into());
         }
         let command = values.remove(0);
-        let commands = "native-redaction, native-integration, scanner-differential, resource-sample, masking-latency, kernel, load, watchdog-orphans, verify, measure-selected-bash, report";
+        let names = commands
+            .iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+            .join(", ");
         if ["--help", "-h", "help"].contains(&command.as_str()) {
-            println!("Usage: agent-guard-devtools <command> [options]\nCommands: {commands}");
+            println!("Usage: agent-guard-devtools <command> [options]\nCommands: {names}");
             std::process::exit(0);
         }
-        if command == "resource-sample" {
-            // The destination and child argv are positional and must pass through.
+        let Some(spec) = commands.iter().find(|c| c.name == command) else {
+            return Err(format!("unknown command; choose: {names}").into());
+        };
+        let Some(options) = spec.options else {
             if values.len() == 1 && ["--help", "-h"].contains(&values[0].as_str()) {
-                println!(
-                    "Usage: agent-guard-devtools resource-sample destination command [args...]"
-                );
+                println!("Usage: agent-guard-devtools {command} destination command [args...]");
                 std::process::exit(0);
             }
-            return Ok(Self { command, values });
-        }
-        let options: &[&str] = match command.as_str() {
-            "native-redaction" => &["--core", "--source"],
-            "output-prepare" => &["--core"],
-            "native-integration" => &["--core", "--scanner"],
-            "scanner-differential" => &[
-                "--scanner",
-                "--candidate-scanner",
-                "--control-scanner",
-                "--source",
-                "--out",
-            ],
-            "masking-latency" => &[
-                "--binary",
-                "--baseline",
-                "--native-core",
-                "--prepare-core",
-                "--host",
-                "--scanner",
-                "--candidate-scanner",
-                "--audit-state",
-                "--runs",
-                "--timeout",
-                "--case",
-            ],
-            "kernel" => &["--core", "--runs"],
-            "load" => &[
-                "--binary",
-                "--core",
-                "--prepare-core",
-                "--scanner",
-                "--workers",
-                "--requests",
-            ],
-            "watchdog-orphans" => &["--binary", "--baseline", "--scanner", "--runs"],
-            "verify" => &["--out", "--native-core", "--shards"],
-            "report" => &["--results", "--html"],
-            "measure-selected-bash" => &[],
-            _ => return Err(format!("unknown command; choose: {commands}").into()),
+            return Ok((spec, Self { values }));
         };
-        let flags: &[&str] = if command == "masking-latency" {
-            &[
-                "--resources",
-                "--include-boundaries",
-                "--trace-processes",
-                "--packaged-native",
-                "--baseline-packaged-native",
-                "--fused-output",
-            ]
-        } else if command == "load" {
-            &["--packaged-native", "--fused-output"]
-        } else {
-            &[]
-        };
+        let flags = spec.flags;
         if values
             .iter()
             .any(|v| ["--help", "-h"].contains(&v.as_str()))
@@ -164,7 +183,7 @@ impl Args {
             }
             ensure(index > start, format!("option requires a value: {name}"))?;
         }
-        Ok(Self { command, values })
+        Ok((spec, Self { values }))
     }
     pub fn all(&self, name: &str) -> Vec<String> {
         self.values
@@ -209,6 +228,64 @@ pub fn cli() -> Result<String> {
         .join("plugins/agent-guard/bin/agent-guard")
         .display()
         .to_string())
+}
+// The CLI and the code modules it sources: the files its AG_LIB_FILES names,
+// in that order, from lib/ beside the file a link to the CLI names, as the CLI
+// finds them. A CLI that declares no modules is one file.
+pub fn cli_sources(cli: &Path) -> Result<Vec<PathBuf>> {
+    // A FIFO or a device would block the read; the CLI refuses those too.
+    let regular = |path: &Path| -> Result<()> {
+        ensure(
+            std::fs::metadata(path)?.is_file(),
+            format!("not a regular file: {}", path.display()),
+        )
+    };
+    let cli = std::fs::canonicalize(cli)?;
+    regular(&cli)?;
+    let text = std::fs::read(&cli)?;
+    let lib = cli.parent().ok_or("CLI directory missing")?.join("lib");
+    let mut declared = text.split(|byte| *byte == b'\n').filter_map(|line| {
+        line.strip_prefix(b"AG_LIB_FILES='")
+            .and_then(|rest| rest.strip_suffix(b"'"))
+    });
+    let names = declared
+        .next()
+        .map(|names| String::from_utf8_lossy(names).into_owned());
+    ensure(declared.next().is_none(), "AG_LIB_FILES is declared twice")?;
+    let mut sources = vec![cli];
+    for name in names.iter().flat_map(|names| names.split_whitespace()) {
+        let module = lib.join(name);
+        regular(&module)?;
+        sources.push(module);
+    }
+    Ok(sources)
+}
+// One digest for the CLI and its modules: the sha256 of each file, then its
+// path from the CLI's directory, one line per file. The CLI refuses a linked
+// bin/lib or module, so a link is part of the digest even to the same bytes.
+pub fn cli_digest(cli: &Path) -> Result<String> {
+    let sources = cli_sources(cli)?;
+    let dir = sources[0]
+        .parent()
+        .ok_or("CLI directory missing")?
+        .to_path_buf();
+    let linked = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    let mut lines = String::new();
+    if linked(&dir.join("lib")) {
+        lines.push_str("link  lib\n");
+    }
+    for path in &sources {
+        let name = path
+            .strip_prefix(&dir)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        let link = if linked(path) { " (link)" } else { "" };
+        lines.push_str(&format!("{}  {name}{link}\n", hash(path)?));
+    }
+    Ok(format!("{:x}", Sha256::digest(lines.as_bytes())))
 }
 pub fn absolute(path: impl AsRef<Path>) -> Result<String> {
     Ok(std::fs::canonicalize(path)?.display().to_string())
@@ -278,6 +355,102 @@ pub fn base_env(scanner: &str) -> Result<Env> {
         ("AGENT_GUARD_OUTPUT_REDACT".into(), "mask".into()),
     ]))
 }
+/// The settings an agent-facing command (a hook, check or exec) takes only
+/// from the personal settings file when a value would loosen protection: the
+/// CLI's AG_SETTINGS_FILE_ONLY and AG_SETTINGS_RANKED.
+const PERSONAL_SETTINGS: [&str; 20] = [
+    "DENY_READ_PATHS",
+    "DENY_BASH_PATTERNS",
+    "GITLEAKS_CONFIG",
+    "GITLEAKS_BIN",
+    "GITLEAKS_BIN_DIR",
+    "GITLEAKS_HELPER_TRACE",
+    "RUST_CORE_BIN",
+    "PII_PROVIDER",
+    "PII_REDACT_URL",
+    "PII_SKIP",
+    "BIN",
+    "INFRA_FAILURE_MODE",
+    "PROMPT_GUARD_MODE",
+    "OUTPUT_REDACT",
+    "DENY_READ_MODE",
+    "KNOWN_VALUE_REDACT",
+    "TRACKED_FILE_EXCEPTION",
+    "PII_HOOK_MODE",
+    "GITLEAKS_HELPER",
+    "COMMAND_WRAPPING",
+];
+
+/// Whether the personal settings file takes this value (personal_settings_read):
+/// the CLI refuses the whole file over one line it does not take.
+fn file_takes(name: &str, value: &str) -> bool {
+    let path = value.len() > 1 && value.starts_with('/');
+    !value.chars().any(char::is_control)
+        && match name {
+            "INFRA_FAILURE_MODE" => ["open", "closed"].contains(&value),
+            "PROMPT_GUARD_MODE" => ["block", "mask", "warn", "off"].contains(&value),
+            "OUTPUT_REDACT"
+            | "KNOWN_VALUE_REDACT"
+            | "TRACKED_FILE_EXCEPTION"
+            | "COMMAND_WRAPPING" => ["on", "off"].contains(&value),
+            "DENY_READ_MODE" => ["block", "mask"].contains(&value),
+            "PII_HOOK_MODE" => ["off", "block", "mask"].contains(&value),
+            "PII_PROVIDER" => ["regex", "http", "pleno"].contains(&value),
+            "PII_REDACT_URL" => !value.is_empty(),
+            "PII_SKIP" => true,
+            "GITLEAKS_HELPER" => value == "off" || path,
+            _ => path,
+        }
+}
+
+/// Points HOME at home, a directory this run made, and writes there the
+/// personal settings file with each of those settings env gives a value the
+/// file takes, so an agent-facing command runs with them; env keeps them for
+/// a CLI from before the file. A policy file is given as a private copy: the
+/// CLI refuses one inside a Git work tree.
+pub fn personal_settings(env: &mut Env, home: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let dir = home.join(".config/agent-guard");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir.join("files"))?;
+    let mut lines = String::new();
+    for name in PERSONAL_SETTINGS {
+        let key = format!("AGENT_GUARD_{name}");
+        let Some(mut value) = env.get(&key).filter(|v| file_takes(name, v)).cloned() else {
+            continue;
+        };
+        if ["DENY_READ_PATHS", "DENY_BASH_PATTERNS", "GITLEAKS_CONFIG"].contains(&name)
+            && Path::new(&value).is_file()
+        {
+            let copy = dir.join("files").join(name);
+            std::fs::copy(&value, &copy)?;
+            std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600))?;
+            value = copy.display().to_string();
+        }
+        lines.push_str(&format!("{key}={value}\n"));
+    }
+    let file = dir.join("settings");
+    if lines.is_empty() {
+        match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    } else {
+        let staged = dir.join(".settings.new");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&staged)?
+            .write_all(lines.as_bytes())?;
+        std::fs::rename(&staged, &file)?;
+    }
+    env.insert("HOME".into(), home.display().to_string());
+    Ok(())
+}
 pub fn invoke(
     command: &[String],
     input: &[u8],
@@ -285,12 +458,39 @@ pub fn invoke(
     cwd: Option<&Path>,
     timeout: f64,
 ) -> Result<(f64, Output)> {
+    run(command, input, env, cwd, timeout, true)
+}
+/// Like invoke, but the child sees env alone: nothing of the caller's session.
+pub fn invoke_isolated(
+    command: &[String],
+    input: &[u8],
+    env: &Env,
+    cwd: Option<&Path>,
+    timeout: f64,
+) -> Result<(f64, Output)> {
+    run(command, input, env, cwd, timeout, false)
+}
+fn run(
+    command: &[String],
+    input: &[u8],
+    env: &Env,
+    cwd: Option<&Path>,
+    timeout: f64,
+    inherit: bool,
+) -> Result<(f64, Output)> {
     ensure(
         !command.is_empty() && timeout.is_finite() && timeout > 0.0,
         "invalid command/timeout",
     )?;
+    while INTERRUPTED.load(Ordering::Relaxed) {
+        // The cleanup thread is about to end the process; start nothing new.
+        std::thread::park();
+    }
     let start = Instant::now();
     let mut builder = Command::new(&command[0]);
+    if !inherit {
+        builder.env_clear();
+    }
     builder
         .args(&command[1..])
         .envs(env)

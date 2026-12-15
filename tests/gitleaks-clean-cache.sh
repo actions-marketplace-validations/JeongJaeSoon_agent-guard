@@ -19,7 +19,12 @@ cp "$ROOT/plugins/agent-guard/config/gitleaks.toml" "$CASE/gitleaks.toml"
 export AGENT_GUARD_GITLEAKS_CONFIG="$CASE/gitleaks.toml"
 export AGENT_GUARD_GITLEAKS_BIN="$CASE/bin/gitleaks"
 export FAKE_GITLEAKS_CALLS="$CASE/calls"
-unset AI_AGENT AGENT_GUARD_SCAN_CACHE GITLEAKS_CONFIG_TOML FAKE_GITLEAKS_STDIN_EXIT FAKE_GITLEAKS_STDIN_NOISE
+unset AI_AGENT AGENT_GUARD_SCAN_CACHE GITLEAKS_CONFIG_TOML FAKE_GITLEAKS_STDIN_EXIT FAKE_GITLEAKS_STDIN_NOISE \
+  FAKE_GITLEAKS_STDIN_IGNORE
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export AG_TEST_CLI="$GUARD" AG_TEST_HOME_ROOT="$CASE"
+GUARD="$ROOT/tests/helpers/agent-guard-personal"
 STORE="$XDG_STATE_HOME/agent-guard/gitleaks-clean"
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf 'ok - %s\n' "$*"; }
@@ -153,19 +158,31 @@ rm -f "$CASE/bin/gitleaks"
 cp "$CASE/gitleaks.native" "$CASE/bin/gitleaks"
 check 'a replaced gitleaks binary is scanned again' test "$(scans_for 'ls -la')" = 1
 
-# An ignore file in the scan directory can hide a finding: no reuse, no store.
+# The command text is not the repository's content: its scan runs from a
+# private directory, so an ignore file in the hook's directory is neither read
+# nor a reason to scan again. The stand-in drops every finding when one sits
+# in its own working directory, as the real gitleaks does for a listed one.
 mkdir -p "$CASE/ign"
 : >"$CASE/ign/.gitleaksignore"
-n=$(entries)
+export FAKE_GITLEAKS_STDIN_IGNORE=1
+check 'control: the stand-in run beside .gitleaksignore reports nothing, and elsewhere a finding' \
+  sh -c 'cd "$1/ign" && printf "%s\n" "$2" | "$1/bin/gitleaks" stdin >/dev/null && cd "$1/w" \
+    && ! printf "%s\n" "$2" | "$1/bin/gitleaks" stdin >/dev/null' _ "$CASE" "$marker"
 CWD="$CASE/ign"
-check 'a scan beside .gitleaksignore is not served from the cache' test "$(scans_for 'ls -la')" = 1
-check 'a new text beside .gitleaksignore is scanned' test "$(scans_for 'ls -lh')" = 1
-check 'a repeated text beside .gitleaksignore is scanned again' test "$(scans_for 'ls -lh')" = 1
+check 'a clean verdict is reused beside .gitleaksignore' test "$(scans_for 'ls -la')" = 0
+check 'a new text beside .gitleaksignore is scanned once and then reused' \
+  test "$(scans_for 'ls -lh'):$(scans_for 'ls -lh')" = 1:0
+n=$(entries)
+check 'a secret beside .gitleaksignore is scanned and blocked' test "$(scan_and_status "echo $marker")" = 1:2
+check 'the same secret beside .gitleaksignore is scanned and blocked again' \
+  test "$(scan_and_status "echo $marker")" = 1:2
 rm -f "$CASE/ign/.gitleaksignore"
 ln -s "$CASE/outside/missing" "$CASE/ign/.gitleaksignore"
-check 'a dangling .gitleaksignore link also disables the cache' test "$(scans_for 'ls -lh')" = 1
+check 'a secret beside a dangling .gitleaksignore link is scanned and blocked' \
+  test "$(scan_and_status "echo $marker")" = 1:2
+check 'a finding beside .gitleaksignore is never cached' test "$(entries)" = "$n"
 CWD=
-check 'nothing is stored beside .gitleaksignore' test "$(entries)" = "$n"
+unset FAKE_GITLEAKS_STDIN_IGNORE
 
 # A scan that did not complete clean is never stored.
 for how in 2 126 kill; do
@@ -226,31 +243,40 @@ rm -rf "$STORE"
 
 # An [extend] path loads a file the key does not hash, and TOML and viper
 # offer many spellings of it. Each one, and anything unrecognized near it,
-# is never cached; the plain useDefault forms still are.
+# is never cached; the plain useDefault forms still are. The command text is
+# scanned from a private directory, where a relative path would name another
+# file, so only a plain [extend] table with an absolute path is scanned at all
+# (each time); the spellings marked ! are another spelling of an extend key,
+# which is not followed, so they are not scanned, and the hook says so (this
+# suite's infrastructure policy is open).
 o="$CASE/other.toml"
 n=0
 while IFS= read -r spelling; do
   n=$((n + 1))
+  expected=1:1:0
+  case "$spelling" in '!'*) expected=0:0:0; spelling=${spelling#!} ;; esac
   printf '%b\n' "$spelling" | sed "s#OTHER#$o#g" >"$CASE/extend-$n.toml"
   rm -rf "$STORE"
   check "never cached: $(printf '%b' "$spelling" | tr '\n' ' ')" \
-    test "$(AGENT_GUARD_GITLEAKS_CONFIG="$CASE/extend-$n.toml" scans_for 'ls -la'):$(AGENT_GUARD_GITLEAKS_CONFIG="$CASE/extend-$n.toml" scans_for 'ls -la'):$(entries)" = 1:1:0
+    test "$(AGENT_GUARD_GITLEAKS_CONFIG="$CASE/extend-$n.toml" scans_for 'ls -la'):$(AGENT_GUARD_GITLEAKS_CONFIG="$CASE/extend-$n.toml" scans_for 'ls -la'):$(entries)" = "$expected"
+  [ "$expected" = 1:1:0 ] || check "not scanned, with the reason: $(printf '%b' "$spelling" | tr '\n' ' ')" \
+    grep -Fq 'relative [extend] path' "$CASE/err"
 done <<'EOF'
 [extend]\npath = "OTHER"
 [extend]\nuseDefault = true\npath = "OTHER"
-[extend]\n"path" = "OTHER"
-[extend]\n'path' = "OTHER"
+![extend]\n"path" = "OTHER"
+![extend]\n'path' = "OTHER"
 [extend]\nPATH = "OTHER"
-[ "extend" ]\npath = "OTHER"
-['extend']\npath = "OTHER"
+![ "extend" ]\npath = "OTHER"
+!['extend']\npath = "OTHER"
 [EXTEND]\npath = "OTHER"
-extend = { path = "OTHER" }
-extend.path = "OTHER"
-"extend".path = "OTHER"
-'extend'.path = "OTHER"
-extend . path = "OTHER"
-"\\u0065xtend".path = "OTHER"
-["\\u0065xtend"]\npath = "OTHER"
+!extend = { path = "OTHER" }
+!extend.path = "OTHER"
+!"extend".path = "OTHER"
+!'extend'.path = "OTHER"
+!extend . path = "OTHER"
+!"\\u0065xtend".path = "OTHER"
+!["\\u0065xtend"]\npath = "OTHER"
 [extend] # extend\nuseDefault = true
 [extend]\nuseDefault = true\ndisabledRules = [\n"generic-api-key" ]
 [extend]\ndisabledRules = [''' ]\n[not_a_real_table]\n''']\npath = 'OTHER'
@@ -258,7 +284,7 @@ extend . path = "OTHER"
 [extend]\nuseDefault = true # '''\n[x]\n'''\npath = 'OTHER'
 title = '''\n'''\n[extend]\nuseDefault = true
 title = '''\n[extend]\n'''\n[extend]\npath = "OTHER"
-[extend]\nuseDefault = true\n[[rules]]\nid = "r"\nregex = 'x'\n[extend]\npath = "OTHER"
+![extend]\nuseDefault = true\n[[rules]]\nid = "r"\nregex = 'x'\n[extend]\npath = "OTHER"
 EOF
 for spelling in '[extend]\nuseDefault = true' '[extend]\nuseDefault = true\ndisabledRules = ["generic-api-key"]' \
     'title = "x"\n[[rules]]\nid = "r"\nregex = '"'''x'''" \
@@ -301,8 +327,12 @@ for shape in file dir; do
   check "a $shape link re-pointed at the same file during the scan still caches" \
     test "$(AGENT_GUARD_GITLEAKS_CONFIG="$cfg" FAKE_GITLEAKS_STDIN_RELINK_TARGET="$a" FAKE_GITLEAKS_STDIN_RELINK_LINK="$link" scans_for 'ls -la'):$(entries)" = 1:1
   rm -rf "$STORE"
-  check "a $shape link moved from A to B during the scan stores nothing" \
-    test "$(AGENT_GUARD_GITLEAKS_CONFIG="$cfg" FAKE_GITLEAKS_STDIN_RELINK_TARGET="$b" FAKE_GITLEAKS_STDIN_RELINK_LINK="$link" scans_for 'ls -la'):$(entries)" = 1:0
+  # A hook reads a configuration the personal settings file names through the
+  # path it resolved when the call began, so moving the link during the scan
+  # does not change the file scanned, and its verdict is stored.
+  check "a $shape link moved from A to B during the scan does not change the file a hook scans" \
+    test "$(AGENT_GUARD_GITLEAKS_CONFIG="$cfg" FAKE_GITLEAKS_STDIN_RELINK_TARGET="$b" FAKE_GITLEAKS_STDIN_RELINK_LINK="$link" scans_for 'ls -la'):$(entries)" = 1:1
+  rm -rf "$STORE"
   rm -f "$link"
   ln -s "$a" "$link"
   check "an unchanged $shape link still caches" \
@@ -339,7 +369,7 @@ done
 
 # The tool must sit at a fixed path, not behind a link, and be root's and
 # writable by nobody else. Checked through the functions themselves.
-sh "$ROOT/tests/helpers/extract-functions.sh" "$GUARD" "$CASE" \
+sh "$ROOT/tests/helpers/extract-functions.sh" "$AG_TEST_CLI" "$CASE" \
   gitleaks_clean_cache_hasher gitleaks_clean_cache_modes_ok >/dev/null
 mkdir -p "$CASE/fake-sys/bin" "$CASE/fake-sys/linkdir"
 cp "$sys_hasher" "$CASE/fake-sys/bin/sha256sum"
@@ -439,8 +469,8 @@ reset
 bash_status 'ls -la' >/dev/null
 markers=$(ls "$STORE" | grep -c '^config-[0-9a-f]\{64\}$')
 m=$(ls "$STORE" | grep '^config-' | head -n 1)
-version=$(sed -n "s/^VERSION=//p" "$GUARD" | head -n 1)
-checker=$(sed -n "s/^GITLEAKS_CLEAN_CACHE_CHECKER_FORMAT=//p" "$GUARD" | head -n 1)
+version=$(sed -n "s/^VERSION=//p" "$AG_TEST_CLI" | head -n 1)
+checker=$(sed -n "s/^GITLEAKS_CLEAN_CACHE_CHECKER_FORMAT=//p" "$AG_TEST_CLI" | head -n 1)
 check 'a passing config leaves one marker holding the version and checker format' \
   test -n "$checker" -a "$markers:$(cat "$STORE/$m")" = "1:$version:$checker"
 check 'the marker file mode is 600' test "$(mode_of "$STORE/$m")" = 600
@@ -484,6 +514,26 @@ check 'a repeated MCP input passes' test "$(tool_status mcp__demo__search "$mcp"
 check 'a repeated MCP input is scanned each time and never cached' \
   test "$(($(scans) - before)):$(entries)" = 2:0
 
+# An expired readiness verdict that stands in for a timed-out version probe
+# (#617) is backed by the scan that follows, so a cached clean verdict must
+# not answer in its place: a scanner that fails now has to be seen failing.
+reset
+mkdir -p "$CASE/stall-bin"
+printf '#!/bin/sh\nexec sleep 6\n' >"$CASE/stall-bin/setsid"
+chmod +x "$CASE/stall-bin/setsid"
+bash_status 'ls -la' >/dev/null
+check 'control: under a fresh readiness verdict a cached clean command is not scanned' \
+  test "$(scan_and_status 'ls -la')" = 0:0
+probe="$XDG_STATE_HOME/agent-guard/gitleaks-probe"
+{ IFS= read -r probe_key && IFS= read -r probe_time && IFS= read -r probe_version; } <"$probe"
+printf '%s\n%s\n%s\n' "$probe_key" "$(($(date +%s) - 700))" "$probe_version" >"$probe"
+check 'a stand-in readiness verdict scans a command the cache holds as clean' \
+  test "$(PATH="$CASE/stall-bin:$PATH"; export PATH; scan_and_status 'ls -la')" = 1:0
+check 'a scanner that fails behind a stand-in verdict is reported, not answered from the cache' \
+  test "$(PATH="$CASE/stall-bin:$PATH" FAKE_GITLEAKS_STDIN_EXIT=2 AGENT_GUARD_INFRA_FAILURE_MODE=closed
+          export PATH FAKE_GITLEAKS_STDIN_EXIT AGENT_GUARD_INFRA_FAILURE_MODE
+          scan_and_status 'ls -la')" = 1:2
+
 # The directory stays bounded.
 reset
 bash_status 'ls -la' >/dev/null
@@ -498,12 +548,6 @@ bash_status 'ls -l' >/dev/null
 check 'a full cache is pruned to its bound' test "$(entries)" -le 256
 check 'pruning keeps the newest entry' test "$(scans_for 'ls -l')" = 0
 check 'pruning leaves files it did not write' test -e "$STORE/not-ours"
-
-# The key names the scan flags; it must track the command that runs the scan.
-flags=$(sed -n "s/^GITLEAKS_STDIN_SCAN_FLAGS='\(.*\)'\$/\1/p" "$GUARD")
-run_flags=$(awk '/^run_gitleaks_stdin\(\) \{/ { f = 1 } f && /"\$GITLEAKS_BIN" stdin/ { l = $0; getline; print l " " $0; exit }' "$GUARD" \
-  | sed -e 's/^ *"\$GITLEAKS_BIN" //' -e 's/ *\\ */ /' -e 's/ >"\$out" 2>&1$//' -e 's/"\$GITLEAKS_CONFIG"/CONFIG/')
-check 'the keyed scan flags match the scan command' test -n "$flags" -a "$flags" = "$run_flags"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

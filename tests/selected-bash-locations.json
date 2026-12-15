@@ -9,9 +9,10 @@
   },
   "version_newer": {
     "relative_lines": [
-      2
+      2,
+      3
     ],
-    "body_sha256": "dacb611410a15ef0a80135e95914ba25852ffe641dfbe32970174410b8d6e835"
+    "body_sha256": "a49a894d2dd7df25886c8824ddeadd5ebe4b189fe1882191ffe25490a8b9d95d"
   },
   "frame_json_string_leaves": {
     "relative_lines": [
@@ -30,7 +31,7 @@
       2,
       3
     ],
-    "body_sha256": "5654d9078b528a7933a67350961c23ae3832e185ad0962a14427846af63537f9"
+    "body_sha256": "671575f523aa63a826d4c8a7c5f7365775140ab04bc02476332f7a10daabf5f7"
   },
   "deny_path_char_hex_pattern": {
     "relative_lines": [

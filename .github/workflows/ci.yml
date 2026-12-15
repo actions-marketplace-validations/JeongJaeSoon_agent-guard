@@ -3,15 +3,21 @@ name: CI
 on:
   workflow_dispatch:
   pull_request:
+  # An ordinary merge runs Linux only, so the macOS legs run on release merges
+  # and on manual runs, which include release verification at the release SHA.
+  # There is no nightly run: it skipped a main that had not changed, so it
+  # tested only commits a push had already run on Linux, and macOS is checked
+  # before a release only (about 2.6 runner hours a day).
   push:
     branches:
       - main
 
-# Replace only obsolete runs of the same PR. Non-PR runs have unique groups,
-# so main verification and manual checks cannot cancel each other.
+# Replace only obsolete runs: of the same PR, or of an older main push. Manual
+# runs keep unique groups, so the release gate's dispatch at a release SHA is
+# never cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
@@ -28,23 +34,72 @@ env:
   GITLEAKS_CHECKSUM_LINUX_X64: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
 
 jobs:
+  release-evidence:
+    # Only a main push can reuse evidence; pull requests and manual runs skip
+    # this job, so the required scan never waits for it.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Agent Guard waits for this job; a stalled lookup must not hold it.
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      reuse: ${{ steps.release.outputs.reuse == 'true' || steps.tested.outputs.reuse == 'true' }}
+      ordinary: ${{ steps.tested.outputs.ordinary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Only a main push compares release history. Strings: a numeric 0
+          # is false in an expression.
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          persist-credentials: false
+      - id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/scripts/reuse-release-tree.sh >> "$GITHUB_OUTPUT"
+      # A main push of a tree its PR run already passed reuses that run.
+      - id: tested
+        if: steps.release.outputs.reuse != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/scripts/reuse-tested-tree.sh ci.yml >> "$GITHUB_OUTPUT"
   secret-guard:
     name: Agent Guard
+    # Agent Guard is required: it reports even when evidence lookup fails,
+    # and an empty answer selects full coverage.
+    needs: release-evidence
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      oses: ${{ steps.scope.outputs.oses }}
       check_prefix: ${{ steps.scope.outputs.check_prefix }}
+      include: ${{ steps.scope.outputs.include }}
+      macos: ${{ steps.scope.outputs.macos }}
+      tests: ${{ steps.scope.outputs.tests }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request checks out its merge commit; its first parent is
+          # the base, so the two commits give the pull request's changes.
+          fetch-depth: 2
 
       - name: Select CI coverage and check identity
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_REF: ${{ github.head_ref }}
-        run: sh .github/scripts/ci-scope.sh "$EVENT_NAME" "$HEAD_REF" >> "$GITHUB_OUTPUT"
+          ORDINARY: ${{ needs.release-evidence.outputs.ordinary }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed"
+          else
+            : > "$RUNNER_TEMP/changed"
+          fi
+          sh .github/scripts/ci-scope.sh "$EVENT_NAME" "$HEAD_REF" "$ORDINARY" < "$RUNNER_TEMP/changed" >> "$GITHUB_OUTPUT"
 
       - name: Scan for secrets
         uses: ./
@@ -53,45 +108,50 @@ jobs:
           gitleaks-version: ${{ env.GITLEAKS_VERSION }}
           gitleaks-checksum: ${{ env.GITLEAKS_CHECKSUM_LINUX_X64 }}
 
+      # The tree this run tests (a PR run checks out its merge commit); the main
+      # push of the same tree reuses this run only through this record. Without
+      # it the main push runs again, so a failed upload never fails the job.
+      - name: Record the tested tree
+        if: github.event_name == 'pull_request' && steps.scope.outputs.tests == 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/tested-tree"
+          git rev-parse 'HEAD^{tree}' > "$RUNNER_TEMP/tested-tree/tree"
+      - name: Upload the tested tree
+        if: github.event_name == 'pull_request' && steps.scope.outputs.tests == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-tree
+          path: ${{ runner.temp }}/tested-tree/tree
+          retention-days: 30
+          # A re-run keeps the run id and must replace the earlier record.
+          overwrite: true
+
   test-shard:
     name: ${{ matrix.suite }} (${{ matrix.os }})
-    needs: secret-guard
+    needs: [secret-guard, release-evidence]
+    # A failed evidence job reuses nothing: the shards still run.
+    if: ${{ !cancelled() && needs.secret-guard.result == 'success' && needs.release-evidence.outputs.reuse != 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.secret-guard.outputs.oses) }}
+        # Linux only; the macOS legs are test-shard-macos.
+        os: [ubuntu-latest]
         bundle: [core, commands, navigation-claude, navigation-codex, scanner]
-        include:
-          - bundle: core
-            suite: Core, host adapters and Git
-            shards: '1 3'
-          - bundle: commands
-            suite: Command policies
-            shards: '2'
-          - bundle: navigation-claude
-            suite: Shell navigation (Claude)
-            shards: '5'
-            navigation_host: claude
-          - bundle: navigation-codex
-            suite: Shell navigation (Codex)
-            shards: '5'
-            navigation_host: codex
-          - bundle: scanner
-            suite: CLI, scanner and output
-            shards: '4'
-          # Merges into main/release's existing macOS core job; otherwise
-          # creates a job that must supply every bundle field itself.
-          - os: macos-latest
-            bundle: core
-            suite: Core, host adapters and Git
-            shards: '1 3'
+        timeout_minutes: [25]
+        # Suites: see ci-scope.sh.
+        include: ${{ fromJSON(needs.secret-guard.outputs.include) }}
     runs-on: ${{ matrix.os }}
     # Keep a bounded runner lifetime. Partitions are balanced by measured
-    # test time, not assertion count; see docs/development/ci.md for mapping and evidence.
+    # test time, not assertion count; see CONTRIBUTING.md#test-partitions for the mapping.
     # The earlier ~14-minute partition 5 measurement was a child sharing one
     # runner with partition 2, not an independent runner duration.
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.timeout_minutes }}
     steps:
+      - name: Record test job start
+        run: echo "TEST_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,8 +160,10 @@ jobs:
           persist-credentials: false
 
       - name: Install pinned gitleaks (Linux x64)
-        # Only shard 4 consumes real gitleaks. Other shards use the bundled
-        # mock; installing the same archive there adds four unused downloads.
+        # Only shard 4 and the rule suites of the Codex navigation job consume
+        # real gitleaks. Other shards use the bundled mock; installing the
+        # same archive there adds unused downloads. The navigation partition
+        # itself keeps the mock, which tests/run.sh puts first on PATH.
         # Real gitleaks is REQUIRED on Linux shard 4 so tests/run.sh exercises its
         # real-detection block (the #124 anchored-placeholder scan-accuracy
         # regressions) and so `make smoke-test` can run end-to-end. On macOS the
@@ -109,7 +171,7 @@ jobs:
         # which gives full cross-OS coverage on main and release PRs. The
         # macOS/darwin archive has a different checksum than the pin above, so
         # the real-gitleaks + smoke steps are scoped to Linux only.
-        if: runner.os == 'Linux' && matrix.bundle == 'scanner'
+        if: runner.os == 'Linux' && (matrix.bundle == 'scanner' || matrix.bundle == 'navigation-codex') && needs.secret-guard.outputs.tests == 'true'
         run: |
           set -euo pipefail
           archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
@@ -124,15 +186,31 @@ jobs:
           echo "${RUNNER_TEMP}/agent-guard-bin" >> "${GITHUB_PATH}"
 
       - name: Run tests
+        # A documentation-only pull request skips the suites; the job still
+        # reports under its name, and main and release PRs run everything.
+        if: needs.secret-guard.outputs.tests == 'true'
         env:
           TEST_PARTITIONS: ${{ matrix.shards }}
           AGENT_GUARD_TEST_NAVIGATION_HOST: ${{ matrix.navigation_host }}
+          # On Linux the gitleaks rule suites are a step of the Codex navigation
+          # job (below), so partition 4 leaves them to it.
+          AGENT_GUARD_TEST_RULE_SUITES_STEP: ${{ runner.os == 'Linux' && '1' || '' }}
         run: |
           jq --version
           # IDs come only from the checked-in matrix; the driver validates
           # one or two distinct IDs and preserves every child exit status.
           read -r -a partitions <<< "$TEST_PARTITIONS"
           bash .github/scripts/run-test-bundle.sh "${partitions[@]}"
+
+      - name: Real gitleaks rule suites (Linux)
+        # The suites that check the rules and allowlists of gitleaks.toml
+        # against the real scanner. They are a step of this job, not of the
+        # scanner job, because the scanner job is the longest of a pull request
+        # and this one the shortest, and not a job of their own because branch
+        # protection requires this job by name. The script fails on Linux CI
+        # when gitleaks is missing, and when a suite skips.
+        if: runner.os == 'Linux' && matrix.bundle == 'navigation-codex' && needs.secret-guard.outputs.tests == 'true'
+        run: sh tests/real-gitleaks-rules.sh
 
       - name: Require real gitleaks integration ran (Linux)
         # Fail closed if the real-detection block silently self-skipped: on a
@@ -141,7 +219,7 @@ jobs:
         # about. On Linux gitleaks is installed above, so a skip here is a bug.
         # The block lives in shard 4; moving it without updating this condition
         # fails the grep below instead of passing silently.
-        if: runner.os == 'Linux' && matrix.bundle == 'scanner'
+        if: runner.os == 'Linux' && matrix.bundle == 'scanner' && needs.secret-guard.outputs.tests == 'true'
         run: |
           set -eu
           if grep -q 'real gitleaks not available; skipped real-gitleaks integration tests' "${RUNNER_TEMP}/test-output.txt"; then
@@ -152,14 +230,63 @@ jobs:
             || { echo "::error::expected real-gitleaks detection assertions are missing from the test output" >&2; exit 1; }
 
       - name: Smoke test (real git/jq/gitleaks E2E)
-        if: runner.os == 'Linux' && matrix.bundle == 'scanner'
+        if: runner.os == 'Linux' && matrix.bundle == 'scanner' && needs.secret-guard.outputs.tests == 'true'
         run: make smoke-test
+
+      - name: Summarize suite timings and job time budget
+        if: always() && needs.secret-guard.outputs.tests == 'true'
+        env:
+          TEST_JOB_TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
+        run: sh .github/scripts/test-timing-summary.sh
+
+  test-shard-macos:
+    # The macOS legs of a full run (release verification, manual runs and
+    # release merges), with the same check names as before.
+    name: ${{ matrix.suite }} (${{ matrix.os }})
+    needs: [secret-guard, release-evidence]
+    if: ${{ !cancelled() && needs.secret-guard.result == 'success' && needs.release-evidence.outputs.reuse != 'true' && needs.secret-guard.outputs.macos != '[]' }}
+    strategy:
+      fail-fast: false
+      # The macOS runners are shared with other repositories, five for the
+      # account: two at a time finish the nine legs in 75 to 90 minutes
+      # (measured 2026-12-07..13), inside the wait of release verification.
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.secret-guard.outputs.macos) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    steps:
+      - name: Record test job start
+        run: echo "TEST_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run tests
+        # The suites use the bundled mock scanner here; the real-gitleaks
+        # blocks run in the Linux jobs.
+        if: needs.secret-guard.outputs.tests == 'true'
+        env:
+          TEST_PARTITIONS: ${{ matrix.shards }}
+          AGENT_GUARD_TEST_NAVIGATION_HOST: ${{ matrix.navigation_host }}
+        run: |
+          jq --version
+          read -r -a partitions <<< "$TEST_PARTITIONS"
+          bash .github/scripts/run-test-bundle.sh "${partitions[@]}"
+
+      - name: Summarize suite timings and job time budget
+        if: always() && needs.secret-guard.outputs.tests == 'true'
+        env:
+          TEST_JOB_TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
+        run: sh .github/scripts/test-timing-summary.sh
 
   test:
     # Only full coverage may produce the names release.yml consumes.
-    # Any selected shard failure still fails both aggregate checks.
+    # Any shard or awk timing failure fails both aggregate checks.
     name: ${{ needs.secret-guard.outputs.check_prefix }} (${{ matrix.os }})
-    needs: [secret-guard, test-shard]
+    needs: [secret-guard, test-shard, test-shard-macos, release-evidence, long-input]
     if: always()
     strategy:
       matrix:
@@ -170,14 +297,61 @@ jobs:
       - name: Require every test shard to pass
         env:
           SHARDS_RESULT: ${{ needs.test-shard.result }}
+          MACOS_RESULT: ${{ needs.test-shard-macos.result }}
+          MACOS_LEGS: ${{ needs.secret-guard.outputs.macos }}
+          LONG_INPUT_RESULT: ${{ needs.long-input.result }}
+          REUSED: ${{ needs.release-evidence.outputs.reuse }}
+          EVIDENCE_RESULT: ${{ needs.release-evidence.result }}
         run: |
+          if [ "$LONG_INPUT_RESULT" != success ]; then
+            echo "::error::large hook inputs finished with: $LONG_INPUT_RESULT" >&2
+            exit 1
+          fi
+          if [ "$REUSED" = true ] && [ "$EVIDENCE_RESULT" = success ]; then
+            echo 'Required checks passed on the identical tested tree'
+            exit 0
+          fi
           if [ "$SHARDS_RESULT" != success ]; then
             echo "::error::test shards finished with: $SHARDS_RESULT" >&2
             exit 1
           fi
+          # Only a scope that selected no macOS leg may go without them; an
+          # unreadable scope requires them.
+          if [ "$MACOS_LEGS" != '[]' ] && [ "$MACOS_RESULT" != success ]; then
+            echo "::error::macOS test shards finished with: $MACOS_RESULT" >&2
+            exit 1
+          fi
+
+  long-input:
+    name: Large hook inputs (${{ matrix.awk }})
+    needs: secret-guard
+    if: ${{ !cancelled() && needs.secret-guard.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        awk: [mawk, gawk, busybox]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the selected awk
+        if: needs.secret-guard.outputs.tests == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.awk }}
+      - name: Compare large inputs with controls
+        if: needs.secret-guard.outputs.tests == 'true'
+        env:
+          AGENT_GUARD_TEST_LONG_INPUT_AWKS: ${{ matrix.awk }}
+          AGENT_GUARD_TEST_REQUIRE_AWKS: ${{ matrix.awk }}
+        run: sh tests/long-input.sh
 
   lint:
     name: Lint
+    needs: release-evidence
+    if: ${{ !cancelled() && needs.release-evidence.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -240,11 +414,18 @@ jobs:
           # added, and five had already fallen out of it.
           #
           # One process per file: a single invocation over every script peaked
-          # at 13.6 GiB resident memory (OOM on the runner); `xargs -n 1`
-          # peaked at 1.8 GiB. xargs exits 123 when any invocation fails, and
-          # pipefail propagates that.
+          # at 13.6 GiB resident memory (OOM on the runner). xargs exits 123
+          # when any invocation fails, and pipefail propagates that.
+          #
+          # --extended-analysis=false: the dataflow analysis is what grows with
+          # file size. On tests/run.sh alone it passed 13 GiB (measured,
+          # ShellCheck 0.11.0), and the runner was shut down mid-step with no
+          # diagnostics once that file grew a little more. Without it the same
+          # file takes 0.3 GiB and 7 s. This step gates on error-severity
+          # findings only, and on the other 114 scripts the two modes print
+          # the same result (measured).
           { git ls-files -z '*.sh'; printf '%s\0' plugins/agent-guard/bin/agent-guard githooks/pre-commit; } \
-            | xargs -0 -n 1 shellcheck --severity=error
+            | xargs -0 -n 1 shellcheck --severity=error --extended-analysis=false
 
       - name: actionlint workflows
         # actionlint auto-discovers every workflow under .github/workflows and

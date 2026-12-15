@@ -3,13 +3,22 @@ set -u
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 GUARD="$ROOT/plugins/agent-guard/bin/agent-guard"
 MOCK_GITLEAKS="$ROOT/tests/fixtures/mock-gitleaks"
-CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-deny-mask.XXXXXX")
-CASE=$(CDPATH= cd -- "$CASE" && pwd -P)
+# Exit before the cleanup trap exists: an empty CASE would make `cd -- ""`
+# resolve to the current directory, which the trap then removes.
+CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-deny-mask.XXXXXX") || exit 1
+[ -n "$CASE" ] || exit 1
+CASE=$(CDPATH= cd -- "$CASE" && pwd -P) || exit 1
 trap 'chmod -R u+rwx "$CASE" 2>/dev/null; rm -rf "$CASE"' 0
 export AGENT_GUARD_LOG_MODE=off
 export AGENT_GUARD_GITLEAKS_BIN="$MOCK_GITLEAKS"
 export AGENT_GUARD_WARNING_DIR="$CASE/warnings"
 unset AI_AGENT AGENT_GUARD_DENY_READ_MODE AGENT_GUARD_INFRA_FAILURE_MODE
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE/home"
+mkdir -p "$HOME"
+export AG_TEST_CLI="$GUARD" AG_TEST_HOME_ROOT="$CASE"
+GUARD="$ROOT/tests/helpers/agent-guard-personal"
 pass=0; fail=0
 ok() { pass=$((pass + 1)); printf 'ok - %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'not ok - %s\n' "$1"; }
@@ -133,7 +142,7 @@ for mode in "" block; do
 "
     hook "$host" "$mode" "$(bash_json "cat $DOT")"
     expect_blocked "$host: mode '${mode:-unset}' cat blocks as before without guidance" \
-      "agent-guard: if the command reads no protected file, rewrite the matched text so it is not path-shaped and retry; do not weaken the deny list. Examples: jq '.[\"key\"]' instead of jq '.key'; a commit message that omits the path; a structured Grep pattern instead of an inline shell search."
+      "agent-guard: checking whether a protected file exists or reading its metadata is not supported; if that or the content of a protected file is needed, ask the user. Do not weaken the deny list or reshape the command to pass this check."
   done
 done
 
@@ -168,6 +177,10 @@ for cmd in "cat \"$DOT\"" "cat '$DOT'" "cat \$PWD/$DOT" "cat .en*" "cat .en?" \
   hook claude mask "$(bash_json "$cmd")"
   expect_blocked "mask '$cmd' blocks without content and ends with the guidance" "$GUIDE"
 done
+# Codex reads files through shell commands, so its hint names cat only.
+hook codex mask "$(bash_json "cat $DOT | head")"
+expect_blocked "codex: mask 'cat | head' ends with a cat-only guidance" \
+  'agent-guard: for a masked view, read the protected file alone with `cat <path>`'
 
 for tool in Grep Glob NotebookRead; do
   hook claude mask "$(jq -nc --arg t "$tool" --arg p "$W/$DOT" '{tool_name:$t,tool_input:{path:$p,notebook_path:$p,pattern:"x"}}')"

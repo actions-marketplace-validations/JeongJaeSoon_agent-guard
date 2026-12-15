@@ -1,6 +1,6 @@
 /*
- * Process-free stand-in for gitleaks, used only by bench/process-count/run.sh
- * and tests/gitleaks-clean-cache.sh.
+ * Process-free stand-in for gitleaks, used by bench/instruction-count/run.sh,
+ * tests/gitleaks-clean-cache.sh and tests/log-off-state-cache.sh.
  *
  * It implements the same contract as tests/fixtures/mock-gitleaks (stdin, dir
  * and version modes; AGENT_GUARD_TEST_SECRET or "PRIVATE KEY" is a finding)
@@ -11,12 +11,18 @@
  *     (the cache refuses #! scripts), so steady-state hooks are measured.
  * Test-only knobs, all unset by the bench: FAKE_GITLEAKS_CALLS names a file
  * that gets one line (the mode) per invocation; FAKE_GITLEAKS_STDIN_EXIT forces
- * the stdin exit status ("kill" ends it with SIGKILL, as a host timeout does);
+ * the stdin exit status ("kill" ends it with SIGKILL, as a host timeout does;
+ * "segv" with SIGSEGV, as a crash does); FAKE_GITLEAKS_STDIN_SEGV_ONCE names a
+ * file whose absence makes one stdin scan create it and end with SIGSEGV;
+ * FAKE_GITLEAKS_STDIN_SAVE names a file each stdin scan appends its input to;
  * FAKE_GITLEAKS_STDIN_NOISE prints an error line and exits 0;
  * FAKE_GITLEAKS_STDIN_APPEND names a file that each stdin scan appends a line
  * to (a config edited while the scan runs); FAKE_GITLEAKS_STDIN_RELINK_TARGET
  * and FAKE_GITLEAKS_STDIN_RELINK_LINK point that link at that target during
- * each stdin scan (a symlinked config retargeted while the scan runs).
+ * each stdin scan (a symlinked config retargeted while the scan runs);
+ * FAKE_GITLEAKS_STDIN_IGNORE makes a stdin scan report nothing when a
+ * .gitleaksignore sits in its working directory (the real gitleaks drops
+ * every finding such a file lists).
  * It is not a scanner and must never be installed as one.
  */
 #define _XOPEN_SOURCE 700
@@ -103,6 +109,10 @@ int main(int argc, char **argv) {
     }
     buf = slurp(stdin, &len);
     found = has_secret(buf, len);
+    if (getenv("FAKE_GITLEAKS_STDIN_IGNORE")) {
+      struct stat ignore;
+      if (lstat(".gitleaksignore", &ignore) == 0) found = 0;
+    }
     {
       const char *forced = getenv("FAKE_GITLEAKS_STDIN_EXIT");
       const char *append = getenv("FAKE_GITLEAKS_STDIN_APPEND");
@@ -119,7 +129,22 @@ int main(int argc, char **argv) {
           fclose(a);
         }
       }
+      const char *save = getenv("FAKE_GITLEAKS_STDIN_SAVE");
+      const char *segv_once = getenv("FAKE_GITLEAKS_STDIN_SEGV_ONCE");
+      if (save && *save) {
+        FILE *s = fopen(save, "ab");
+        if (s) {
+          fwrite(buf, 1, len, s);
+          fclose(s);
+        }
+      }
+      if (segv_once && *segv_once && access(segv_once, F_OK) != 0) {
+        FILE *m = fopen(segv_once, "w");
+        if (m) fclose(m);
+        raise(SIGSEGV);
+      }
       if (forced && strcmp(forced, "kill") == 0) raise(SIGKILL);
+      if (forced && strcmp(forced, "segv") == 0) raise(SIGSEGV);
       if (forced && *forced) return atoi(forced);
       if (getenv("FAKE_GITLEAKS_STDIN_NOISE")) {
         puts("error: simulated scanner error");

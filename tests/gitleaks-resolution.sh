@@ -3,7 +3,18 @@ set -u
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 GUARD="$ROOT/plugins/agent-guard/bin/agent-guard"
+# Keep doctor from querying a real Codex on the developer's PATH.
+export AGENT_GUARD_CODEX_TRUST_CHECK=off
 CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-gitleaks-resolution.XXXXXX")
+# A plain path: the audit directory under HOME may hold no link, such as /var
+# on macOS.
+CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P) || exit 1
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE_ROOT/home"
+mkdir -p "$HOME"
+export AG_TEST_CLI="$GUARD" AG_TEST_HOME_ROOT="$CASE_ROOT"
+GUARD="$ROOT/tests/helpers/agent-guard-personal"
 ORIGINAL_PATH=$PATH
 REAL_JQ=$(command -v jq)
 REAL_SLEEP=$(command -v sleep)
@@ -361,7 +372,8 @@ NO_RMDIR_BIN="$CASE_ROOT/no-rmdir-bin"
 mkdir -p "$NO_RMDIR_BIN"
 printf '%s\n' '#!/bin/sh' 'exit 1' >"$NO_RMDIR_BIN/mktemp"
 chmod +x "$NO_RMDIR_BIN/mktemp"
-for no_rmdir_tool in sh dirname pwd jq git awk rm wc tr sleep mkdir setsid perl; do
+# id, ls, stat and uname let the CLI check the personal settings file.
+for no_rmdir_tool in sh dirname pwd jq git awk rm wc tr sleep mkdir setsid perl id ls stat uname; do
   no_rmdir_path=$(command -v "$no_rmdir_tool" 2>/dev/null || true)
   [ -n "$no_rmdir_path" ] && ln -s "$no_rmdir_path" "$NO_RMDIR_BIN/$no_rmdir_tool"
 done
@@ -414,12 +426,13 @@ printf '%s' "$BIND_PAYLOAD" \
 status=$?
 private_versions=$(grep -Fc "$BIND_PRIVATE_CANON/gitleaks version" "$CASE_ROOT/binding-log" 2>/dev/null || true)
 private_scans=$(grep -Fc "$BIND_PRIVATE_CANON/gitleaks stdin" "$CASE_ROOT/binding-log" 2>/dev/null || true)
-if [ "$status" -eq 0 ] && [ "$private_versions" -eq 1 ] \
-   && [ "$private_scans" -ge 1 ] \
-   && ! grep -Fq "$BIND_PATH_CANON/gitleaks" "$CASE_ROOT/binding-log"; then
-  ok "relative private selection stays bound across PostToolUse cwd changes"
+# The personal settings file takes only an absolute path, and the environment
+# never names the gitleaks directory: PATH's gitleaks scans.
+if [ "$status" -eq 0 ] && [ "$private_versions" -eq 0 ] && [ "$private_scans" -eq 0 ] \
+   && grep -Fq "$BIND_PATH_CANON/gitleaks stdin" "$CASE_ROOT/binding-log"; then
+  ok "a relative AGENT_GUARD_GITLEAKS_BIN_DIR in the environment is ignored"
 else
-  not_ok "relative private selection is reused after cwd changes (status $status, versions $private_versions, scans $private_scans)"
+  not_ok "a relative AGENT_GUARD_GITLEAKS_BIN_DIR in the environment is ignored (status $status, versions $private_versions, scans $private_scans)"
 fi
 
 : >"$CASE_ROOT/binding-log"
@@ -433,13 +446,12 @@ printf '%s' "$BIND_PAYLOAD" \
 status=$?
 explicit_versions=$(grep -Fc "$BIND_EXPLICIT_CANON/gitleaks version" "$CASE_ROOT/binding-log" 2>/dev/null || true)
 explicit_scans=$(grep -Fc "$BIND_EXPLICIT_CANON/gitleaks stdin" "$CASE_ROOT/binding-log" 2>/dev/null || true)
-if [ "$status" -eq 0 ] && [ "$explicit_versions" -eq 1 ] \
-   && [ "$explicit_scans" -ge 1 ] \
+if [ "$status" -eq 0 ] && [ "$explicit_versions" -eq 0 ] && [ "$explicit_scans" -eq 0 ] \
    && ! grep -Fq "$BIND_PRIVATE_CANON/gitleaks" "$CASE_ROOT/binding-log" \
-   && ! grep -Fq "$BIND_PATH_CANON/gitleaks" "$CASE_ROOT/binding-log"; then
-  ok "relative explicit selection stays bound across PostToolUse cwd changes"
+   && grep -Fq "$BIND_PATH_CANON/gitleaks stdin" "$CASE_ROOT/binding-log"; then
+  ok "a relative AGENT_GUARD_GITLEAKS_BIN in the environment is ignored"
 else
-  not_ok "relative explicit selection is reused after cwd changes (status $status, versions $explicit_versions, scans $explicit_scans)"
+  not_ok "a relative AGENT_GUARD_GITLEAKS_BIN in the environment is ignored (status $status, versions $explicit_versions, scans $explicit_scans)"
 fi
 
 REMOVED_BIN="$BIND_ROOT/removed-rel"
@@ -459,7 +471,7 @@ printf '%s' '{"session_id":"removed-ready-binary","tool_name":"Write","tool_inpu
   | (cd "$BIND_ROOT" && env AGENT_GUARD_LOG_MODE=off \
       AGENT_GUARD_INFRA_FAILURE_MODE=closed \
       AGENT_GUARD_WARNING_DIR="$CASE_ROOT/removed-warning" \
-      AGENT_GUARD_GITLEAKS_BIN=removed-rel/gitleaks \
+      AGENT_GUARD_GITLEAKS_BIN="$REMOVED_BIN/gitleaks" \
       PATH="$BIND_PATH:$ORIGINAL_PATH" \
       "$GUARD" hook-pre-tool) >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
 status=$?
@@ -500,8 +512,9 @@ for mode in open closed; do
   slow_elapsed=$(( $(date +%s) - slow_start ))
   expected_status=0
   [ "$mode" = closed ] && expected_status=2
+  # One retry after a timeout: two 2s deadlines, never the stub's two 6s sleeps.
   if [ "$status" -eq "$expected_status" ] \
-     && [ "$slow_elapsed" -le 5 ] && [ ! -e "$SLOW_SCAN_MARKER" ] \
+     && [ "$slow_elapsed" -le 9 ] && [ ! -e "$SLOW_SCAN_MARKER" ] \
      && grep -Fq 'Scanner readiness: timeout.' "$CASE_ROOT/err" \
      && grep -Fq "AGENT_GUARD_INFRA_FAILURE_MODE=$mode" "$CASE_ROOT/err"; then
     ok "slow version probe follows $mode policy before a scanned route (${slow_elapsed}s)"
@@ -530,9 +543,189 @@ for diagnostic_host in claude codex; do
   fi
 done
 
+# The prompt guard's assignment check needs no scanner, so a scanner that
+# cannot start or fails must not let a value that check finds through (#617).
+# The value is generated at run time; the stubs never see a real secret.
+prompt_value=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+prompt_assignment="DB_PASSWORD=$prompt_value"
+READY_BIN="$CASE_ROOT/ready-prompt-bin"
+make_scanner "$READY_BIN/gitleaks" '8.31.0' 0
+FAILING_BIN="$CASE_ROOT/failing-version-bin"
+make_scanner "$FAILING_BIN/gitleaks" '8.31.0' 1
+SCAN_ERROR_BIN="$CASE_ROOT/scan-error-bin"
+mkdir -p "$SCAN_ERROR_BIN"
+cat >"$SCAN_ERROR_BIN/gitleaks" <<'STUB'
+#!/bin/sh
+case "${1:-}" in
+  version) printf '%s\n' '8.31.0'; exit 0 ;;
+  stdin) cat >/dev/null; printf '%s\n' 'synthetic scanner crash'; exit 2 ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$SCAN_ERROR_BIN/gitleaks"
+# $1 host, $2 policy, $3 scanner, $4 session, $5 prompt
+run_prompt() {
+  (
+    unset AI_AGENT
+    jq -nc --arg p "$5" --arg s "$4" \
+      '{hook_event_name:"UserPromptSubmit",prompt:$p,session_id:$s}' \
+      | env AGENT_GUARD_LOG_MODE=off AGENT_GUARD_HOOK_HOST="$1" \
+          AGENT_GUARD_PROMPT_GUARD_MODE=block AGENT_GUARD_PII_HOOK_MODE=off \
+          AGENT_GUARD_GITLEAKS_BIN="$3" AGENT_GUARD_INFRA_FAILURE_MODE="$2" \
+          AGENT_GUARD_WARNING_DIR="$CASE_ROOT/prompt-warning-$4" \
+          "$GUARD" hook-user-prompt >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+  )
+}
+prompt_scanner() {
+  case "$1" in
+    timeout) printf '%s\n' "$SLOW_BIN/gitleaks" ;;
+    failed) printf '%s\n' "$FAILING_BIN/gitleaks" ;;
+    scan-error) printf '%s\n' "$SCAN_ERROR_BIN/gitleaks" ;;
+    ready) printf '%s\n' "$READY_BIN/gitleaks" ;;
+  esac
+}
+# Controls: a working scanner passes a clean prompt silently and the
+# assignment check blocks the value.
+run_prompt claude open "$(prompt_scanner ready)" control-clean 'ordinary benign prompt'
+status=$?
+if [ "$status" -eq 0 ] && [ ! -s "$CASE_ROOT/out" ] && [ ! -s "$CASE_ROOT/err" ]; then
+  ok "clean prompt passes silently with a ready scanner"
+else
+  not_ok "clean prompt control with a ready scanner (status $status)"
+fi
+run_prompt claude open "$(prompt_scanner ready)" control-secret "$prompt_assignment"
+status=$?
+if [ "$status" -eq 2 ] && grep -Fq 'contains secret-like values' "$CASE_ROOT/err"; then
+  ok "assignment prompt is blocked with a ready scanner"
+else
+  not_ok "assignment prompt control with a ready scanner (status $status)"
+fi
+for prompt_host in claude codex; do
+  for prompt_case in timeout failed scan-error; do
+    rm -f "$SLOW_SCAN_MARKER"
+    run_prompt "$prompt_host" open "$(prompt_scanner "$prompt_case")" \
+      "$prompt_host-$prompt_case" "$prompt_assignment"
+    status=$?
+    if [ "$status" -eq 2 ] && [ ! -s "$CASE_ROOT/out" ] && [ ! -e "$SLOW_SCAN_MARKER" ] \
+       && grep -Fq 'contains secret-like values' "$CASE_ROOT/err" \
+       && ! grep -Fq "$prompt_value" "$CASE_ROOT/out" "$CASE_ROOT/err"; then
+      ok "assignment prompt is blocked in open mode when the scanner is $prompt_case ($prompt_host)"
+    else
+      not_ok "assignment prompt with a $prompt_case scanner in open mode ($prompt_host, expected 2, got $status)"
+    fi
+  done
+done
+run_prompt claude open "$(prompt_scanner failed)" handback-failed \
+  "$(printf '<agent-message from="a1b2c3d4">\n[Subagent hand-back] The report follows:\n- %s\n' "$prompt_assignment")"
+status=$?
+if [ "$status" -eq 2 ] && grep -Fq 'blocked a subagent hand-back' "$CASE_ROOT/err" \
+   && ! grep -Fq "$prompt_value" "$CASE_ROOT/out" "$CASE_ROOT/err"; then
+  ok "hand-back with an assignment is blocked in open mode when the scanner failed"
+else
+  not_ok "hand-back with an assignment and a failed scanner (expected 2, got $status)"
+fi
+run_prompt claude closed "$(prompt_scanner failed)" closed-failed 'ordinary benign prompt'
+status=$?
+if [ "$status" -eq 2 ] \
+   && grep -Fq 'Blocking because AGENT_GUARD_INFRA_FAILURE_MODE=closed' "$CASE_ROOT/err"; then
+  ok "closed mode still blocks a prompt when the scanner failed"
+else
+  not_ok "closed mode with a failed scanner (expected 2, got $status)"
+fi
+# A prompt the assignment check passes is still let through in open mode, but
+# never silently: the host notice repeats only once per interval, and stderr
+# says on every pass that the scanner did not run.
+for prompt_host in claude codex; do
+  for prompt_round in first repeat; do
+    run_prompt "$prompt_host" open "$(prompt_scanner timeout)" \
+      "$prompt_host-unscanned" 'ordinary benign prompt'
+    status=$?
+    prompt_shape=no
+    case "$prompt_round" in
+      first)
+        jq -se 'length == 1 and (.[0].hookSpecificOutput
+            | .hookEventName == "UserPromptSubmit"
+              and (.additionalContext | contains("Scanner readiness: timeout.")))' \
+          "$CASE_ROOT/out" >/dev/null 2>&1 && prompt_shape=yes
+        ;;
+      repeat) [ -s "$CASE_ROOT/out" ] || prompt_shape=yes ;;
+    esac
+    if [ "$status" -eq 0 ] && [ "$prompt_shape" = yes ] \
+       && [ "$(grep -c 'Scanner readiness: timeout.' "$CASE_ROOT/err")" -eq 1 ] \
+       && grep -Fq 'the secret scan did not run' "$CASE_ROOT/err" \
+       && grep -Fq 'continuing because AGENT_GUARD_INFRA_FAILURE_MODE=open' "$CASE_ROOT/err"; then
+      ok "unscanned clean prompt passes with a stderr note ($prompt_host, $prompt_round)"
+    else
+      not_ok "unscanned clean prompt stderr note ($prompt_host, $prompt_round, status $status)"
+    fi
+  done
+done
+
+# A version probe that timed out is retried once, except by SessionStart. The
+# stub hangs its first FLAKY_HANGS version calls and records each one, so the
+# counts do not depend on timing. Only the stub's scan flags the marker word.
+FLAKY_BIN="$CASE_ROOT/flaky-version-bin"
+mkdir -p "$FLAKY_BIN"
+sed -e "s|@SLEEP@|$REAL_SLEEP|g" >"$FLAKY_BIN/gitleaks" <<'STUB'
+#!/bin/sh
+case "${1:-}" in
+  version)
+    printf 'version\n' >>"$FLAKY_VERSION_LOG"
+    [ "$(grep -c . "$FLAKY_VERSION_LOG")" -gt "$FLAKY_HANGS" ] || exec '@SLEEP@' 6
+    printf '%s\n' '8.31.0'
+    exit 0
+    ;;
+  stdin)
+    case "$(cat)" in
+      *synthetic-rule-only-marker*) printf '%s\n' 'Finding: synthetic'; exit 1 ;;
+    esac
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+STUB
+chmod +x "$FLAKY_BIN/gitleaks"
+FLAKY_VERSION_LOG="$CASE_ROOT/flaky-version-log"
+export FLAKY_VERSION_LOG FLAKY_HANGS
+rule_only_prompt='please review synthetic-rule-only-marker'
+# $1 hangs, $2 expected status, $3 expected version calls, $4 label
+flaky_prompt_case() {
+  FLAKY_HANGS=$1
+  : >"$FLAKY_VERSION_LOG"
+  run_prompt claude open "$FLAKY_BIN/gitleaks" "flaky-$1" "$rule_only_prompt"
+  status=$?
+  flaky_calls=$(grep -c . "$FLAKY_VERSION_LOG")
+  if [ "$status" -eq "$2" ] && [ "$flaky_calls" -eq "$3" ]; then
+    ok "$4 (status $status, $flaky_calls version calls)"
+  else
+    not_ok "$4 (expected status $2 with $3 version calls, got $status with $flaky_calls)"
+  fi
+}
+flaky_prompt_case 0 2 1 "rule-only prompt is blocked by a scanner that answers at once"
+flaky_prompt_case 1 2 2 "rule-only prompt is blocked after one retried version probe"
+flaky_prompt_case 99 0 2 "a scanner that keeps timing out is probed twice, then the open policy applies"
+if grep -Fq 'Scanner readiness: timeout.' "$CASE_ROOT/err"; then
+  ok "the pass after two timed-out probes names the timeout on stderr"
+else
+  not_ok "the pass after two timed-out probes names the timeout on stderr"
+fi
+FLAKY_HANGS=99
+: >"$FLAKY_VERSION_LOG"
+env AGENT_GUARD_LOG_MODE=off AGENT_GUARD_HOOK_HOST=claude \
+  AGENT_GUARD_GITLEAKS_BIN="$FLAKY_BIN/gitleaks" AGENT_GUARD_INFRA_FAILURE_MODE=open \
+  AGENT_GUARD_WARNING_DIR="$CASE_ROOT/flaky-session-start" \
+  "$GUARD" hook-session-start </dev/null >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+status=$?
+flaky_calls=$(grep -c . "$FLAKY_VERSION_LOG")
+if [ "$status" -eq 0 ] && [ "$flaky_calls" -eq 1 ]; then
+  ok "SessionStart probes a timing-out scanner once"
+else
+  not_ok "SessionStart probes a timing-out scanner once (status $status, $flaky_calls version calls)"
+fi
+
 NO_SLEEP_BIN="$CASE_ROOT/no-sleep-bin"
 mkdir -p "$NO_SLEEP_BIN"
-for no_sleep_tool in sh dirname pwd jq git awk mktemp rm wc tr perl; do
+for no_sleep_tool in sh dirname pwd jq git awk mktemp rm wc tr perl id ls stat uname; do
   no_sleep_path=$(command -v "$no_sleep_tool" 2>/dev/null || true)
   [ -n "$no_sleep_path" ] && ln -s "$no_sleep_path" "$NO_SLEEP_BIN/$no_sleep_tool"
 done
@@ -555,7 +748,7 @@ fi
 
 NO_LAUNCHER_BIN="$CASE_ROOT/no-launcher-bin"
 mkdir -p "$NO_LAUNCHER_BIN"
-for no_launcher_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod; do
+for no_launcher_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod id ls stat uname; do
   no_launcher_path=$(command -v "$no_launcher_tool" 2>/dev/null || true)
   [ -n "$no_launcher_path" ] \
     && ln -s "$no_launcher_path" "$NO_LAUNCHER_BIN/$no_launcher_tool"
@@ -646,7 +839,7 @@ mkdir -p "$LAUNCHER_ROOT"
 for launcher_kind in setsid perl; do
   launcher_bin="$LAUNCHER_ROOT/$launcher_kind-bin"
   mkdir -p "$launcher_bin"
-  for launcher_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod; do
+  for launcher_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod id ls stat uname; do
     launcher_path=$(command -v "$launcher_tool" 2>/dev/null || true)
     [ -n "$launcher_path" ] && ln -s "$launcher_path" "$launcher_bin/$launcher_tool"
   done
@@ -736,7 +929,7 @@ done
 exec '@CP@' '@ARCHIVE@' "$destination"
 STUB
 chmod +x "$INSTALL_BIN/curl"
-for install_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod uname shasum tar mv setsid perl; do
+for install_tool in sh dirname pwd jq git awk mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod uname shasum tar mv setsid perl id ls stat; do
   install_path=$(command -v "$install_tool" 2>/dev/null || true)
   [ -n "$install_path" ] && ln -s "$install_path" "$INSTALL_BIN/$install_tool"
 done
@@ -773,7 +966,7 @@ for mode in open closed; do
   [ "$mode" = closed ] && expected_status=2
   if [ "$status" -eq "$expected_status" ] \
      && grep -Fq "AGENT_GUARD_INFRA_FAILURE_MODE=$mode" "$CASE_ROOT/err" \
-     && grep -Fq 'setsid or Perl process-isolation helper' "$CASE_ROOT/err" \
+     && grep -Fq 'missing or unusable: setsid or perl (gitleaks process isolation).' "$CASE_ROOT/err" \
      && [ ! -s "$CASE_ROOT/no-launcher-log" ]; then
     ok "missing isolation launcher follows the $mode infrastructure policy"
   else
@@ -929,6 +1122,60 @@ for capability_cmd in check doctor; do
     ok "$capability_cmd reports missing jq lookbehind without disabling the fallback"
   else
     not_ok "$capability_cmd reports jq lookbehind capability (status $status)"
+  fi
+done
+
+# check must not report ok for a state in which hooks would run degraded.
+make_scanner "$STATE_BIN/gitleaks" 'gitleaks version 8.30.1' 0
+RULELESS_POLICY="$CASE_ROOT/ruleless-deny-bash.txt"
+printf '%s\n' '# every rule commented out' '   ' '  # indented comment' >"$RULELESS_POLICY"
+for policy_case in shipped ruleless; do
+  policy_file="$ROOT/plugins/agent-guard/config/deny-bash-patterns.txt"
+  [ "$policy_case" = shipped ] || policy_file=$RULELESS_POLICY
+  AGENT_GUARD_DENY_BASH_PATTERNS=$policy_file
+  export AGENT_GUARD_DENY_BASH_PATTERNS
+  run_check "$EMPTY_PRIVATE" "$ORIGINAL_PATH" "$STATE_BIN/gitleaks"
+  status=$?
+  unset AGENT_GUARD_DENY_BASH_PATTERNS
+  if [ "$policy_case" = shipped ] && [ "$status" -eq 0 ] \
+      && grep -Fq 'dependencies ok' "$CASE_ROOT/err"; then
+    ok "check accepts the shipped policy files"
+  elif [ "$policy_case" = ruleless ] && [ "$status" -eq 2 ] \
+      && grep -Fq "policy file has no active rule: $RULELESS_POLICY" "$CASE_ROOT/err" \
+      && ! grep -Fq 'dependencies ok' "$CASE_ROOT/err"; then
+    ok "check rejects a policy file with no active rule, as hooks do"
+  else
+    not_ok "check policy readiness ($policy_case, status $status)"
+  fi
+done
+
+# setup reports awk because every hook degrades without it.
+NO_AWK_BIN="$CASE_ROOT/no-awk-bin"
+mkdir -p "$NO_AWK_BIN"
+for no_awk_tool in sh dirname pwd jq git mktemp rm mkdir rmdir wc tr sleep head grep sed cat chmod setsid perl id uname date; do
+  no_awk_path=$(command -v "$no_awk_tool" 2>/dev/null || true)
+  [ -n "$no_awk_path" ] && ln -s "$no_awk_path" "$NO_AWK_BIN/$no_awk_tool"
+done
+for awk_case in present missing; do
+  awk_path=$ORIGINAL_PATH
+  [ "$awk_case" = present ] || awk_path=$NO_AWK_BIN
+  env AGENT_GUARD_LOG_MODE=off \
+    AGENT_GUARD_GITLEAKS_BIN="$STATE_BIN/gitleaks" \
+    PATH="$awk_path" \
+    "$GUARD" setup </dev/null >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+  status=$?
+  if [ "$awk_case" = present ] && [ "$status" -eq 0 ] \
+      && grep -Fq 'awk  ok' "$CASE_ROOT/err" \
+      && grep -Fq 'setup ok' "$CASE_ROOT/err"; then
+    ok "setup reports an available awk"
+  elif [ "$awk_case" = missing ] && [ "$status" -eq 1 ] \
+      && grep -Fq 'awk  missing' "$CASE_ROOT/err" \
+      && grep -Fq 'install awk with your package manager' "$CASE_ROOT/err" \
+      && ! grep -Fq 'setup ok' "$CASE_ROOT/err"; then
+    ok "setup fails and explains a missing awk"
+  else
+    not_ok "setup awk readiness ($awk_case, status $status)"
+    sed 's/^/  stderr: /' "$CASE_ROOT/err"
   fi
 done
 

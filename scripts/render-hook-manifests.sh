@@ -1,9 +1,12 @@
 #!/usr/bin/env sh
 # Render every committed hook manifest from ONE set of tables.
 #
-# Every event's matcher, timeout, and hook subcommand must agree across all four
-# manifests; only the command string and the Claude-only PreToolUse onFailure
-# key legitimately differ. Editing them by hand
+# Every event's matcher, timeout, statusMessage, and hook subcommand must agree
+# across all four manifests; only the command string, the Claude-only
+# PreToolUse onFailure key, and the Claude-only PostToolUseFailure event
+# legitimately differ. Codex titles each hook in `/hooks` with statusMessage
+# ("Unnamed hook" without it); both hosts also show it while the hook runs.
+# Editing them by hand
 # meant twenty copies kept in lockstep, so this script is the single source of
 # truth: edit the tables below, run it, and commit the result.
 #
@@ -27,14 +30,32 @@ CLAUDE_PRE_MATCHER='Write|Edit|MultiEdit|NotebookEdit|Read|NotebookRead|Grep|Glo
 # Anchors keep Claude in JavaScript-regex mode while restricting coverage to
 # exact built-in names plus the MCP namespace. Every relied-on built-in is
 # explicit; no tool is covered only because its name contains a listed token.
-CLAUDE_POST_MATCHER='^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|mcp__.*)$'
+# REPL and Poll are the Code Mode tools whose result is what the model reads:
+# REPL fires when a script ends or throws, Poll when its output is delivered.
+# Eval is the REPL tool's other name in Claude Code 2.1.330 (its li() check);
+# no recorded transcript has an Eval event yet.
+CLAUDE_POST_MATCHER='^(Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|apply_patch|Read|NotebookRead|Grep|Glob|WebFetch|WebSearch|Agent|Task|Skill|Monitor|LSP|ListMcpResourcesTool|ReadMcpResourceTool|REPL|Eval|Poll|mcp__.*)$'
 
-# Plugin command: the host exports a versioned plugin-cache root, so the hook has
-# to resolve a complete, executable payload itself before dispatching.
+# Plugin command: the host exports a versioned plugin-cache root. The command
+# only finds a v1 launcher (hooks/launch.sh) in that root, then in `current`,
+# then in any semver sibling, and execs it with the ORIGINAL root: the launcher
+# owns root selection, deleted-root recovery, the no-substitution rule for an
+# existing incomplete root, the host pin and the once-per-session warning.
+# The inline policy runs only when no launcher exists anywhere (root unset or
+# cache gone): it drains stdin, warns on EVERY call when it continues, and
+# exits 2 with the reason when it blocks. Unset blocks, except for Stop and
+# SessionStart, whose events carry no text to the agent; open and closed
+# apply to every event, as in the launcher. The line has to stay short, so it
+# tells those two by their subcommands being the only ones that start with
+# hook-s (tests/hook-launcher.sh checks every event's default). Keep `${@ROOT_VAR@:-}`: Claude substitutes
+# the exact text `${CLAUDE_PLUGIN_ROOT}` before running the command, and the
+# `:-` form never matches it, so the path arrives only through the environment
+# and cannot break the single-quoted script. The command itself only execs;
+# the launcher stays as the binary's parent for a hook that blocks.
 # @ROOT_VAR@ = plugin-root env var the host exports, @HOST@ = hook-contract
 # host tag, @SUB@ = agent-guard hook subcommand for the event.
 PLUGIN_TEMPLATE=$(cat <<'EOF'
-sh -c 'r=${@ROOT_VAR@:-}; b=${r%/*}; x=; semver() { case ${1:-} in ""|*[!0-9.]*) return 1 ;; esac; o=$IFS; IFS=.; set -- $1; IFS=$o; [ "$#" -eq 3 ] && [ -n "$1" ] && [ -n "$2" ] && [ -n "$3" ]; }; root_ok() { q=$1; e=${2:-}; z="$q/bin/agent-guard"; [ -x "$z" ] && [ -r "$q/config/gitleaks.toml" ] && [ -r "$q/config/deny-read-paths.txt" ] && [ -r "$q/config/deny-bash-patterns.txt" ] || return 1; u=; while IFS= read -r l; do case "$l" in VERSION=*) u=${l#VERSION=}; break ;; esac; done <"$z"; [ -n "$u" ] && { [ -z "$e" ] || [ "$u" = "$e" ]; }; }; if [ -n "$r" ]; then v=${r##*/}; semver "$v" || v=; if root_ok "$r" "$v"; then x="$r/bin/agent-guard"; elif [ ! -e "$r" ]; then c="$b/current"; t=; [ -L "$c" ] && t=$(readlink "$c" 2>/dev/null) || :; if semver "$t" && root_ok "$c" "$t"; then x="$c/bin/agent-guard"; else x=$(for z in "$b"/*/bin/agent-guard; do [ -x "$z" ] || continue; q=${z%/bin/agent-guard}; v=${q##*/}; semver "$v" || continue; root_ok "$q" "$v" || continue; printf "%s\\t%s\\n" "$v" "$z"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | cut -f 2-); fi; fi; fi; if [ ! -x "$x" ]; then mode=${AGENT_GUARD_INFRA_FAILURE_MODE:-open}; case "$mode" in closed) action=blocking ;; *) mode=open; action=continuing ;; esac; d=${AGENT_GUARD_WARNING_DIR:-${TMPDIR:-/tmp}/agent-guard-warnings-${UID:-user}}; p=; while IFS= read -r line || [ -n "$line" ]; do p=$p$line; done; i=${AGENT_GUARD_SESSION_ID:-}; if [ -z "$i" ] && command -v jq >/dev/null 2>&1; then i=$(printf %s "$p" | jq -r ".session_id // empty" 2>/dev/null); fi; if [ -z "$i" ]; then case "$p" in *\"session_id\":\"*) i=${p#*\"session_id\":\"}; i=${i%%\"*}; case "$i" in ""|*[!A-Za-z0-9._:-]*) i= ;; esac ;; esac; fi; if [ -n "$i" ]; then i=$(printf %s "$i" | cksum); else i=ppid-${PPID:-0}; fi; k="$d/manifest-@HOST@-$i-$mode"; warn=1; if [ "$mode" = open ] && mkdir -p "$d" 2>/dev/null; then (umask 077; set -C; : >"$k") 2>/dev/null || { [ -e "$k" ] && warn=0; }; fi; [ "$warn" -eq 0 ] || echo "agent-guard: @ROOT_VAR@ env not set, selected root was incomplete, or no installed binary was found; $action because AGENT_GUARD_INFRA_FAILURE_MODE=$mode" >&2; [ "$mode" = closed ] && exit 2; exit 0; fi; AGENT_GUARD_HOOK_HOST=@HOST@ "$x" @SUB@'
+sh -c 'r=${@ROOT_VAR@:-}; [ -n "$r" ] && for q in "$r" "${r%/*}/current" "${r%/*}"/[0-9]*.[0-9]*.[0-9]*; do [ -f "$q/hooks/launch.sh" ] && exec sh "$q/hooks/launch.sh" @HOST@ @SUB@ "$r"; done; while read -r l; do :; done; m=${AGENT_GUARD_INFRA_FAILURE_MODE:-}; case $m:@SUB@ in closed:*) ;; *:hook-s*) m=open ;; *) m=unset ;; esac; a=blocking; [ $m = open ] && a=continuing; echo "agent-guard: @ROOT_VAR@ env not set or no hook launcher was found; $a because AGENT_GUARD_INFRA_FAILURE_MODE=$m" >&2; [ $m = open ] && exit 0; exit 2'
 EOF
 )
 
@@ -73,14 +94,21 @@ render_manifest() { # $1 = root env var, $2 = host tag, $3/$4 = pre/post matcher
   # 0/2, or prints invalid JSON through unchecked unless onFailure is "block"
   # (Claude Code 2.1.295+).
   # Codex has no such key, so its manifests leave it out.
+  # Claude fires PostToolUseFailure instead of PostToolUse when a tool fails,
+  # so the failure output needs its own registration with the same matcher.
+  # Codex has no such event.
   case "$2" in
-    claude) pre_on_failure=block ;;
-    *) pre_on_failure= ;;
+    claude) pre_on_failure=block; with_failure=1 ;;
+    *) pre_on_failure=; with_failure= ;;
   esac
   # Status-checked assignments: a render_command failure inside a jq argument's
   # command substitution would otherwise be discarded while jq still exits 0.
   pre=$(render_command "$1" "$2" hook-pre-tool "$5") || return 1
   post=$(render_command "$1" "$2" hook-post-tool "$5") || return 1
+  failure=
+  if [ -n "$with_failure" ]; then
+    failure=$(render_command "$1" "$2" hook-post-tool-failure "$5") || return 1
+  fi
   stop=$(render_command "$1" "$2" hook-stop "$5") || return 1
   session=$(render_command "$1" "$2" hook-session-start "$5") || return 1
   prompt=$(render_command "$1" "$2" hook-user-prompt "$5") || return 1
@@ -90,23 +118,35 @@ render_manifest() { # $1 = root env var, $2 = host tag, $3/$4 = pre/post matcher
     --arg pre "$pre" \
     --arg pre_on_failure "$pre_on_failure" \
     --arg post "$post" \
+    --arg failure "$failure" \
     --arg stop "$stop" \
     --arg session "$session" \
     --arg prompt "$prompt" \
-    '{hooks: {
+    '{hooks: ({
        PreToolUse: [{matcher: $pre_matcher,
-                     hooks: [{type: "command", command: $pre, timeout: 60}
+                     hooks: [{type: "command", command: $pre, timeout: 60,
+                              statusMessage: "agent-guard: checking tool call"}
                              + (if $pre_on_failure == "" then {}
                                 else {onFailure: $pre_on_failure} end)]}],
        PostToolUse: [{matcher: $post_matcher,
-                      hooks: [{type: "command", command: $post, timeout: 20}]}],
+                      hooks: [{type: "command", command: $post, timeout: 20,
+                               statusMessage: "agent-guard: scanning tool output"}]}]}
+     + (if $failure == "" then {}
+        else {PostToolUseFailure: [{matcher: $post_matcher,
+                                    hooks: [{type: "command", command: $failure,
+                                             timeout: 20,
+                                             statusMessage: "agent-guard: scanning failed tool output"}]}]} end)
+     + {
        Stop: [{matcher: "",
-               hooks: [{type: "command", command: $stop, timeout: 20}]}],
+               hooks: [{type: "command", command: $stop, timeout: 20,
+                        statusMessage: "agent-guard: scanning changes"}]}],
        SessionStart: [{matcher: "startup|resume|clear|compact",
-                       hooks: [{type: "command", command: $session, timeout: 5}]}],
+                       hooks: [{type: "command", command: $session, timeout: 5,
+                                statusMessage: "agent-guard: checking setup"}]}],
        UserPromptSubmit: [{matcher: "",
-                           hooks: [{type: "command", command: $prompt, timeout: 10}]}]
-     }}'
+                           hooks: [{type: "command", command: $prompt, timeout: 10,
+                                    statusMessage: "agent-guard: scanning prompt"}]}]
+     })}'
 }
 
 render_target() { # $1 = one of the four committed manifest paths

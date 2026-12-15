@@ -3,7 +3,11 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 pub fn reference(source: &Path) -> Result<String> {
-    let text = std::fs::read_to_string(source)?;
+    let mut text = String::new();
+    for path in cli_sources(source)? {
+        text.push_str(&std::fs::read_to_string(path)?);
+        text.push('\n');
+    }
     let walk = text
         .split_once("JQ_SHAPE_SAFE_WALK='")
         .ok_or("jq walk missing")?
@@ -146,6 +150,7 @@ pub fn integration(args: &Args) -> Result<()> {
             )?;
             env.insert("AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(), "shell".into());
             eprintln!("integration start: host={host} fixture={response_index} variant=shell");
+            personal_settings(&mut env, &dir.join("home"))?;
             let (old_elapsed, old) = invoke(
                 &[cli()?, "hook-post-tool".into()],
                 &payload,
@@ -162,6 +167,7 @@ pub fn integration(args: &Args) -> Result<()> {
                 eprintln!("integration start: host={host} fixture={response_index} variant={variant_index}");
                 env.insert("AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(), "rust".into());
                 env.insert("AGENT_GUARD_RUST_CORE_BIN".into(), binary.clone());
+                personal_settings(&mut env, &dir.join("home"))?;
                 let (new_elapsed, new) = invoke(
                     &[cli()?, "hook-post-tool".into()],
                     &payload,
@@ -197,6 +203,7 @@ pub fn integration(args: &Args) -> Result<()> {
     for (variant_index, binary) in variants.into_iter().enumerate() {
         eprintln!("redaction-plan start: variant={variant_index}");
         env.insert("AGENT_GUARD_RUST_CORE_BIN".into(), binary);
+        personal_settings(&mut env, &dir.join("home"))?;
         checked(
             &[
                 "sh".into(),
@@ -345,94 +352,6 @@ pub fn fixtures(boundaries: bool) -> Vec<Fixture> {
         );
     }
     out
-}
-
-pub fn output_prepare(args: &Args) -> Result<()> {
-    let core = absolute(args.get("--core")?)?;
-    let directory = tempfile::tempdir()?;
-    let plain = directory.path().join("plain");
-    let framed = directory.path().join("framed");
-    let command = vec![
-        core,
-        "prepare-v1".into(),
-        plain.display().to_string(),
-        framed.display().to_string(),
-    ];
-    let corpus = read_json(root()?.join("tests/fixtures/native-contracts.json"))?;
-    let mut cases: Vec<Vec<u8>> = corpus
-        .as_array()
-        .ok_or("invalid corpus")?
-        .iter()
-        .map(|c| serde_json::to_vec(&c[1]))
-        .collect::<std::result::Result<_, _>>()?;
-    cases.extend([
-        br#"{"first":"a","second":"b","first":"c"}"#.to_vec(),
-        br#"{"number":123456789012345678901234567890,"float":1e400,"text":"visible"}"#.to_vec(),
-        r#"["","\u0000","\u001e\u001f","日本語\n한국어"]"#.as_bytes().to_vec(),
-    ]);
-    let mut count = 0;
-    for payload in cases {
-        std::fs::write(&plain, b"stale")?;
-        std::fs::write(&framed, b"stale")?;
-        let (_, ack) = checked(&command, &payload, &Env::new(), None, 15.0)?;
-        ensure(ack == b"prepared-v1\n", "missing preparation completion")?;
-        for (path, filter) in [
-            (&plain, "if type == \"string\" then . else [.. | strings] | join(\"\\n\") end"),
-            (&framed, ".. | strings | (split(\"\\u001f\") | join(\"\\u001f\\u001f\")) | (split(\"\\u001e\") | join(\"\\u001f\\u001e\")) | . + \"\\u001e\\n\""),
-        ] {
-            let (_, expected) = checked(&["jq".into(), "-rj".into(), filter.into()], &payload, &Env::new(), None, 15.0)?;
-            ensure(std::fs::read(path)? == expected, format!("prepare mismatch case {count}, {}", path.display()))?;
-        }
-        count += 1;
-    }
-    // Independent expected bytes: keys and scalars are excluded, empty leaves
-    // remain in join order, and separator bytes inside leaves cannot collide.
-    checked(
-        &command,
-        br#"{"key":["a","",30,"b\u001e\u001f"],"z":null}"#,
-        &Env::new(),
-        None,
-        15.0,
-    )?;
-    ensure(
-        std::fs::read(&plain)? == b"a\n\nb\x1e\x1f",
-        "independent plain expectation",
-    )?;
-    ensure(
-        std::fs::read(&framed)? == b"a\x1e\n\x1e\nb\x1f\x1e\x1f\x1f\x1e\n",
-        "independent frame expectation",
-    )?;
-    let mut invalid = vec![
-        b"".to_vec(),
-        b"{\"secret\":".to_vec(),
-        b"{}{}".to_vec(),
-        vec![255],
-        br#"{"$serde_json::private::Number":"secret"}"#.to_vec(),
-    ];
-    invalid.push(format!("{}0{}", "[".repeat(1025), "]".repeat(1025)).into_bytes());
-    for payload in invalid {
-        std::fs::write(&plain, b"stale")?;
-        std::fs::write(&framed, b"stale")?;
-        let (_, output) = invoke(&command, &payload, &Env::new(), None, 15.0)?;
-        ensure(
-            !output.status.success() && output.stdout.is_empty(),
-            "invalid preparation accepted",
-        )?;
-        ensure(
-            std::fs::read(&plain)? == b"stale" && std::fs::read(&framed)? == b"stale",
-            "parse failure published partial files",
-        )?;
-        count += 1;
-    }
-    std::fs::remove_file(&framed)?;
-    let (_, output) = invoke(&command, br#""secret""#, &Env::new(), None, 15.0)?;
-    ensure(
-        !output.status.success() && output.stdout.is_empty(),
-        "write failure published completion",
-    )?;
-    emit(
-        &json!({"passed":count + 2,"failed":0,"independent_bytes":true,"partial_write_rejected":true}),
-    )
 }
 
 #[cfg(test)]

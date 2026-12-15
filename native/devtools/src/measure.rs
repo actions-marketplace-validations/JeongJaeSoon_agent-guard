@@ -94,6 +94,28 @@ fn valid_output(f: &Fixture, host: &str, output: &[u8]) -> Result<bool> {
         Ok(envelope["hookSpecificOutput"]["updatedToolOutput"] == f.expected)
     }
 }
+/// The default path of an agent-facing command, with no personal settings
+/// file: HOME holds none and the CLI finds the scanner on PATH. A CLI from
+/// before that file still reads AGENT_GUARD_GITLEAKS_BIN from env.
+fn default_scanner_path(env: &mut Env, home: &Path, scanner: &str) -> Result<()> {
+    let scanner = Path::new(scanner);
+    ensure(
+        scanner.file_name().is_some_and(|name| name == "gitleaks"),
+        "the scanner must be named gitleaks to be found on PATH",
+    )?;
+    let dir = scanner.parent().unwrap().display().to_string();
+    env.insert(
+        "PATH".into(),
+        match std::env::var("PATH") {
+            Ok(inherited) if !inherited.is_empty() => format!("{dir}:{inherited}"),
+            _ => dir,
+        },
+    );
+    std::fs::create_dir_all(home)?;
+    env.insert("HOME".into(), home.display().to_string());
+    Ok(())
+}
+
 pub fn latency(args: &Args) -> Result<()> {
     let runs = args.positive("--runs", 5)?;
     let timeout: f64 = args.opt("--timeout", "30").parse()?;
@@ -122,24 +144,18 @@ pub fn latency(args: &Args) -> Result<()> {
     }
     binaries.push(("candidate", absolute(args.opt("--binary", cli()?))?));
     let core = args.get("--native-core").ok().map(absolute).transpose()?;
-    let prepare = args.get("--prepare-core").ok().map(absolute).transpose()?;
-    ensure(
-        prepare.is_none() || args.flag("--fused-output"),
-        "prepare requires fused-output",
-    )?;
     ensure(
         !args.flag("--packaged-native") || core.is_some(),
         "packaged measurement requires --native-core for artifact identity",
     )?;
     let mut hashes = json!({});
     for (label, path) in &binaries {
-        hashes[label] = json!(hash(path)?);
+        hashes[label] = json!(cli_digest(Path::new(path))?);
     }
     let mut report = json!({"platform":version(&["uname","-a"])?,"runs":runs,"host":host,"native_core_sha256":core.as_ref().map(hash).transpose()?,"scanner_version":version(&[&scanner,"version"])?,"binary_sha256":hashes,"scanner_sha256":hash(&scanner)?,"config_sha256":hash(&env["AGENT_GUARD_GITLEAKS_CONFIG"])?,"jq_version":version(&["jq","--version"])?,"driver":"agent-guard-devtools (Rust)","logical_cpu_count":unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) },"readiness_cache":"disabled with audit logging","cases":[],"resources":if args.flag("--resources") {Some("CPU includes waited-for descendants; RSS is the maximum individual child peak, not simultaneous tree memory")} else {None}});
     let directory = tempfile::tempdir()?;
-    report["fused_output"] = json!(args.flag("--fused-output"));
-    report["prepare_core_sha256"] = json!(prepare.as_ref().map(hash).transpose()?);
     report["audit_state"] = json!(audit_state);
+    report["personal_settings_file"] = json!(args.flag("--settings-file"));
     report["readiness_cache"] = json!(match audit_state.as_str() {
         "warm" => "logging enabled; isolated state primed once before each case/backend",
         "cold" => "logging enabled; fresh isolated state for every invocation",
@@ -215,14 +231,6 @@ pub fn latency(args: &Args) -> Result<()> {
                 env.insert("AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(), "shell".into());
                 env.insert("AGENT_GUARD_RUST_CORE_BIN".into(), String::new());
                 env.insert(
-                    "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PREPARE_BIN".into(),
-                    String::new(),
-                );
-                env.insert(
-                    "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PIPELINE".into(),
-                    String::new(),
-                );
-                env.insert(
                     "AGENT_GUARD_GITLEAKS_BIN".into(),
                     if *label == "candidate" {
                         candidate_scanner.clone()
@@ -248,16 +256,6 @@ pub fn latency(args: &Args) -> Result<()> {
                     env.insert("AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(), "rust".into());
                 }
                 if *label == "candidate" {
-                    if args.flag("--fused-output") {
-                        env.insert(
-                            "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PIPELINE".into(),
-                            "fused".into(),
-                        );
-                        env.insert(
-                            "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PREPARE_BIN".into(),
-                            prepare.clone().unwrap_or_default(),
-                        );
-                    }
                     if let Some(core) = &core {
                         env.insert("AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(), "rust".into());
                         env.insert(
@@ -269,6 +267,17 @@ pub fn latency(args: &Args) -> Result<()> {
                             },
                         );
                     }
+                }
+                let home = directory.path().join("home");
+                if args.flag("--settings-file") {
+                    crate::common::personal_settings(&mut env, &home)?;
+                } else {
+                    let scanner = if *label == "candidate" {
+                        &candidate_scanner
+                    } else {
+                        &scanner
+                    };
+                    default_scanner_path(&mut env, &home, scanner)?;
                 }
                 let trace = directory.path().join("processes.trace");
                 if audit_state == "warm" && sample == 0 {
@@ -481,29 +490,12 @@ pub fn load(args: &Args) -> Result<()> {
     let requests = args.positive("--requests", 12)?;
     let binary = absolute(args.get("--binary")?)?;
     let core = args.get("--core").ok().map(absolute).transpose()?;
-    let prepare = args.get("--prepare-core").ok().map(absolute).transpose()?;
-    ensure(
-        prepare.is_none() || args.flag("--fused-output"),
-        "prepare requires fused-output",
-    )?;
     ensure(
         !args.flag("--packaged-native") || core.is_some(),
         "packaged load requires --core for artifact identity",
     )?;
-    let mut env = base_env(&args.get("--scanner")?)?;
-    env.insert(
-        "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PIPELINE".into(),
-        if args.flag("--fused-output") {
-            "fused"
-        } else {
-            ""
-        }
-        .into(),
-    );
-    env.insert(
-        "AGENT_GUARD_EXPERIMENTAL_OUTPUT_PREPARE_BIN".into(),
-        prepare.clone().unwrap_or_default(),
-    );
+    let scanner = absolute(args.get("--scanner")?)?;
+    let mut env = base_env(&scanner)?;
     env.insert("AGENT_GUARD_HOOK_HOST".into(), "claude".into());
     env.insert(
         "AGENT_GUARD_EXPERIMENTAL_REDACTOR".into(),
@@ -519,6 +511,8 @@ pub fn load(args: &Args) -> Result<()> {
             },
         );
     }
+    let home = tempfile::tempdir()?;
+    default_scanner_path(&mut env, home.path(), &scanner)?;
     let fixture = fixtures(false)
         .into_iter()
         .find(|f| f.name == "many-replacement-leaves")
@@ -615,6 +609,6 @@ pub fn load(args: &Args) -> Result<()> {
         );
     }
     emit(
-        &json!({"fused_output":args.flag("--fused-output"),"prepare_core_sha256":prepare.as_ref().map(hash).transpose()?,"backend":if core.is_some(){"rust"}else{"shell"},"workers":workers,"requests":requests,"verified":true,"elapsed_seconds":elapsed,"requests_per_second":requests as f64/elapsed,"latency_samples":samples,"median_seconds":median(samples.clone()),"max_seconds":samples.iter().copied().fold(0.0,f64::max),"user_cpu_seconds":u["user_cpu_seconds"],"system_cpu_seconds":u["system_cpu_seconds"],"max_child_peak_rss_kib":u["max_child_peak_rss_kib"],"container_cgroup":cgroup,"sampled_process_rss_peak_kib":rss.iter().copied().fold(0.0,f64::max),"rss_sample_count":rss.len(),"rss_sample_interval_seconds":0.01,"driver_cpu_seconds":number(&driver["user_cpu_seconds"])+number(&driver["system_cpu_seconds"]),"cgroup_isolated":std::env::var("AGENT_GUARD_BENCH_CGROUP_ISOLATED").as_deref()==Ok("1"),"memory_scope":"10 ms sampled sum of RSS in the private container PID namespace, including driver/init; shared pages may be counted multiple times; excludes page cache, daemon and build; sampling may miss short peaks; cgroup counters are not container-specific unless cgroup_isolated is true; ru_maxrss is max individual child peak"}),
+        &json!({"backend":if core.is_some(){"rust"}else{"shell"},"workers":workers,"requests":requests,"verified":true,"elapsed_seconds":elapsed,"requests_per_second":requests as f64/elapsed,"latency_samples":samples,"median_seconds":median(samples.clone()),"max_seconds":samples.iter().copied().fold(0.0,f64::max),"user_cpu_seconds":u["user_cpu_seconds"],"system_cpu_seconds":u["system_cpu_seconds"],"max_child_peak_rss_kib":u["max_child_peak_rss_kib"],"container_cgroup":cgroup,"sampled_process_rss_peak_kib":rss.iter().copied().fold(0.0,f64::max),"rss_sample_count":rss.len(),"rss_sample_interval_seconds":0.01,"driver_cpu_seconds":number(&driver["user_cpu_seconds"])+number(&driver["system_cpu_seconds"]),"cgroup_isolated":std::env::var("AGENT_GUARD_BENCH_CGROUP_ISOLATED").as_deref()==Ok("1"),"memory_scope":"10 ms sampled sum of RSS in the private container PID namespace, including driver/init; shared pages may be counted multiple times; excludes page cache, daemon and build; sampling may miss short peaks; cgroup counters are not container-specific unless cgroup_isolated is true; ru_maxrss is max individual child peak"}),
     )
 }

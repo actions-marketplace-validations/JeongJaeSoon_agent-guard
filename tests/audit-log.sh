@@ -6,8 +6,11 @@ GUARD="$ROOT/plugins/agent-guard/bin/agent-guard"
 # preceding environment assignments before expanding later assignments.
 REAL_MKDIR=$(command -v mkdir)
 REAL_JQ=$(command -v jq)
-CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-audit.XXXXXX")
-CASE=$(CDPATH= cd -- "$CASE" && pwd -P)
+# Exit before the cleanup trap exists: an empty CASE would make `cd -- ""`
+# resolve to the current directory, which the trap then removes.
+CASE=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-audit.XXXXXX") || exit 1
+[ -n "$CASE" ] || exit 1
+CASE=$(CDPATH= cd -- "$CASE" && pwd -P) || exit 1
 trap 'rm -rf "$CASE"' 0
 # After a Bash call, hook-post-tool scans the Git work tree around its cwd, so
 # a caller's dirty checkout (an untracked note or leftover fixture) would turn
@@ -22,6 +25,12 @@ export AGENT_GUARD_GITLEAKS_BIN="$ROOT/tests/fixtures/mock-gitleaks"
 export AGENT_GUARD_WARNING_DIR="$CASE/warnings"
 export AGENT_GUARD_PII_HOOK_MODE=off
 export AGENT_GUARD_INFRA_FAILURE_MODE=open
+# A looser setting reaches agent-facing commands only from the personal
+# settings file; the shim writes each call's settings under this HOME.
+export HOME="$CASE/home"
+mkdir -p "$HOME"
+export AG_TEST_CLI="$GUARD" AG_TEST_HOME_ROOT="$CASE"
+GUARD="$ROOT/tests/helpers/agent-guard-personal"
 pass=0; fail=0
 ok() { pass=$((pass + 1)); printf 'ok - %s\n' "$1"; }
 bad() { fail=$((fail + 1)); printf 'not ok - %s\n' "$1"; }
@@ -57,6 +66,13 @@ check 'clean passthrough status and stdout unchanged' test ! -s "$CASE/out"
 check 'export succeeds' export_logs
 check 'successful invocation has start and finish linked by run ID' jq -es 'length == 2 and .[0].phase == "started" and .[1].phase == "finished" and .[0].run_id == .[1].run_id' "$CASE/export"
 check 'pass does not imply a clean scan' has_outcome pass
+newline_id_event="$XDG_STATE_HOME/agent-guard/event-1000000001-nl0000"
+(umask 077; jq -c '.run_id += "\n"' "$CASE/export" >"$newline_id_event")
+export_logs
+check 'export drops a run ID with a trailing newline' \
+  jq -es 'length == 2 and all(.[]; .run_id | endswith("\n") | not)' "$CASE/export"
+rm -f "$newline_id_event"
+export_logs
 if "$GUARD" logs >"$CASE/default-status.out" 2>"$CASE/default-status.err" \
    && grep -q 'Local diagnostic logging:' "$CASE/default-status.out"; then
   ok 'logs without a subcommand keeps the status default'
@@ -266,13 +282,19 @@ check 'SIGTERM records interruption' has_outcome interrupted
 new_case
 printf '%s' '{"tool_name":"FutureTool"}' | "$GUARD" hook-pre-tool >/dev/null 2>&1
 event=$(find "$XDG_STATE_HOME/agent-guard" -type f -name 'event-*' | head -1)
-i=0
 now=$(date +%s)
-while [ "$i" -lt 1005 ]; do
-  suffix=$(printf '%06d' "$i")
-  cp "$event" "$XDG_STATE_HOME/agent-guard/event-$now-$suffix"
-  i=$((i + 1))
-done
+# The same bytes and mode cp gives each copy, without a process per file.
+event_bytes=$(cat "$event"; printf x)
+event_bytes=${event_bytes%x}
+(
+  umask 077
+  i=0
+  while [ "$i" -lt 1005 ]; do
+    suffix=$((1000000 + i))
+    printf '%s' "$event_bytes" >"$XDG_STATE_HOME/agent-guard/event-$now-${suffix#1}"
+    i=$((i + 1))
+  done
+)
 old_event="$XDG_STATE_HOME/agent-guard/event-1000000000-old123"
 cp "$event" "$old_event"
 old_probe_marker="$XDG_STATE_HOME/agent-guard/live-probe-1000000000-old123"
@@ -315,7 +337,7 @@ check 'retention never recurses into foreign directories' test -f "$XDG_STATE_HO
 # constant, so "the probe came back masked" cannot be told apart from a report
 # that was written without running anything. Read the sentinel out of the binary
 # so this file never carries a second copy of it.
-probe_marker=$(sed -n 's/^LIVE_POST_TOOL_PROBE=//p' "$GUARD" | head -1)
+probe_marker=$(sed -n 's/^LIVE_POST_TOOL_PROBE=//p' "$AG_TEST_CLI" | head -1)
 check 'the live post-tool sentinel is readable from the binary' test -n "$probe_marker"
 probe_secret=supersecretvalue123
 for host in claude codex; do

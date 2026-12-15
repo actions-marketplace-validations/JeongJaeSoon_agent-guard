@@ -36,13 +36,33 @@
 # (`${!PREFIX*}`, `${!arr[@]}`) prints names only and stays allowed.
 \$\{![A-Za-z_][A-Za-z0-9_]*(\}|[:#%/^,~=+?-]|\[[^]@*]|@[A-Za-z])
 (^|[[:space:];|&(])(declare|typeset|local)([[:space:]]+-[A-Za-z]+)*[[:space:]]+-[A-Za-z]*n
-# `eval` that expands a variable's value into the command it runs does the same.
-(^|[[:space:];|&(])eval[[:space:]][^;|&]*(\\\$|\$\$)
+# `eval` text that builds a variable name or a command at run time (`\$$n`, `\${$n}`, `\$A$n`, `\$c args`) does the same; `x=\$(cmd)` or `x=\$v` does not.
+(^|[[:space:];|&(])eval[[:space:]]([^;|&]*(\$\$|[^=;|&]\\\$|\\\$($|[^(A-Za-z_{]|\(\(|\{([^A-Za-z_]|[A-Za-z_][A-Za-z0-9_]*($|[^A-Za-z0-9_}]))|[A-Za-z_][A-Za-z0-9_]*([$\\`{[(]|["'][^[:space:];|&)])))|\\\$)
 # Reading /proc/<pid>/environ dumps the environment. The PID segment is often a
 # shell variable ($$, $BASHPID) the deny-read glob cannot match, so accept any
 # non-space, non-slash segment here.
 /proc/[^[:space:]/]+/environ
-security([[:space:]]+-[^[:space:]]+)*[[:space:]]+find-(generic|internet)-password
+# Both keychain reads share one left boundary: `security` and `/usr/bin/security`
+# match, a longer name ending in it (`my-security`, `mysecurity`) does not.
+(^|[^[:alnum:]_.-])security([[:space:]]+-[^[:space:]]+)*[[:space:]]+find-(generic|internet)-password
+(^|[^[:alnum:]_.-])security([[:space:]]+-[^[:space:]]+)*[[:space:]]+dump-keychain
+# A password in a URL's userinfo (`scheme://user:password@host`, the user may be
+# empty) lands in argv, the process list and the transcript. A variable for the
+# password is held too, since a command that takes the URL gets the expanded
+# value in argv (`${PW}` braces included). Userinfo cannot hold `/ ? # " < >`, so an
+# `@` in a path or query, or later in a compact JSON word
+# (`{"url":"http://localhost:3000","owner":"a@b"}`), does not match.
+# Known accepted residuals, held as well: local default credentials
+# (`postgres://postgres:postgres@localhost`), a placeholder URL or a variable
+# assignment, export or heredoc line that only names a password variable, a
+# regex such as `https://[^:]+:[^@]+@`, and a container transport reference
+# with a tag and a digest (`docker://alpine:3.19@sha256:...`), and a payload
+# word without double quotes that holds a URL and a later `@`
+# (`url=http://localhost:3000&email=a@b`). A quoted scheme or password
+# (`"https"://u:p@host`, `https://u:"$PW"@host`) is held through the
+# quote-removed copy (see the note before the package-manager lines). Not held: a password
+# read with `$(<file)` inside the URL (`https://u:"$(<pw)"@host`).
+[[:alpha:]][[:alnum:]+.-]*://[^/?#[:space:]@:"<>]*:[^/?#[:space:]@"<>]+@
 # A word ending in `op` (`stop reading`) is not the 1Password CLI.
 (^|[^[:alnum:]_.-])op[[:space:]]+read
 (^|[^[:alnum:]_.-])op[[:space:]]+item[[:space:]]+get
@@ -66,16 +86,39 @@ az[[:space:]]+account[[:space:]]+get-access-token
 # literally named `secrets`) over-blocks; rare enough to favor closing the dump.
 kubectl[[:space:]].*get.*[[:space:]]secrets?(/[^[:space:]]+)?[[:space:]].*(-o|--output)[[:space:]=]*(yaml|json|jsonpath|go-template)
 kubectl[[:space:]].*get.*(-o|--output)[[:space:]=]*(yaml|json|jsonpath|go-template).*[[:space:]]secrets?(/[^[:space:]]+)?([[:space:]]|$)
-(curl|wget).*(TOKEN|SECRET|PASSWORD|API[_-]?KEY|ACCESS[_-]?KEY)
+# A secret name in a curl or wget command (its URL, a header, data, a user or
+# a config option), or a secret-named variable expanded before one. Unlike the
+# other lines, this one is read per command (bash_network_command_scope in
+# bin/lib/bash-paths.sh): it holds when curl or wget names the secret after
+# the program, or an earlier stage of its pipeline expands the variable. A
+# name only in another command of the line passes, such as a `NAME=value`
+# assignment for a test run or a filter of curl's output. Where curl or wget
+# is not the command name of a plain command (a wrapper, a variable, a group,
+# a quoted word), the whole line is read as before.
+(curl|wget).*(TOKEN|SECRET|PASSWORD|API[_-]?KEY|ACCESS[_-]?KEY)|[$][{]?[#!]?[A-Za-z0-9_]*(TOKEN|SECRET|PASSWORD|API_?KEY|ACCESS_?KEY).*(curl|wget)
+# `curl -u user:password` (also `-uuser:password`, `--user user:password`,
+# `--user=user:password`, an empty user, the value in quotes, or `-u` last in a
+# short option group such as `-su`) puts the password in argv and the
+# transcript. A variable pair (`-u "$U:$P"`) is held too, since curl gets the
+# expanded value in argv. A name alone (`-u user`, curl then asks for the
+# password) or an empty password (`-u user:`, `-u :` for Negotiate) passes, and
+# so does one variable for the whole pair (`-u "$CREDS"`), which cannot be told
+# apart from a name. Not held: `--proxy-user`/`-U` and wget `--user`/`--password`.
+(^|[^[:alnum:]_.-])curl[[:space:]]([^;|]*[[:space:]])?(-[A-Za-z]*u[[:space:]]*|--user([[:space:]]+|=))['"]?([^-[:space:]:'"][^[:space:]:'"]*)?:[^[:space:]'"]
 gh[[:space:]]+auth[[:space:]]+token
 # Package-manager credential dumps: these print stored auth values with no
 # path or token in the command text, so neither the deny-read scan nor the
 # command gitleaks scan can see them. Write forms (`set`/`unset`, and the
 # legacy `config <host> <value>` set) stay allowed because the secret then
 # appears in the command text and is gitleaks-scanned there. Residual, shared
-# with every entry in this file: obfuscation via `sh -c`, escaped command
-# names, or splitting a command across shell variables is out of scope for a
-# line-oriented regex guard.
+# with every entry in this file: obfuscation via `sh -c`, ANSI-C escapes
+# (`$'\x63url'`), or splitting a command across shell variables is out of
+# scope for a line-oriented regex guard. Quotes or backslashes inside one word
+# (`c'u'rl`, `"sec"urity`, `cu\rl`) and a quoted command name (`"security"`)
+# are not: every line also reads a copy of the command with those quotes
+# removed (bash_join_quoted_words in bin/agent-guard). That copy keeps a quoted
+# argument as written (`grep "printenv" src`, `'a|env|b'`, a JSON body), and
+# keeps any word whose quoted text holds a blank or a shell operator.
 # Every pattern below tolerates a run of leading global options (`-x`/`--flag`)
 # between the binary and its subcommand, since agents routinely emit them
 # (`npm --location=user config get`, `bundle config --parseable`).
@@ -123,3 +166,13 @@ yarn([[:space:]]+-[^[:space:]]+)*[[:space:]]+config[[:space:]]+get[[:space:]]+[^
 # (either flag order); `showPasswords=false` is the safe default and stays
 # allowed. Covers the `./mvnw` wrapper; anchored so prose/filenames don't match.
 (^|[^[:alnum:]_-])mvnw?[[:space:]].*(effective-settings.*showPasswords([^=]|=[^f]|$)|showPasswords([^=]|=[^f]|$).*effective-settings)
+# A jq filter (jq, gojq, jaq, or `gh --jq`/`-q`) that uses the whole `env` or
+# `$ENV` object prints every variable: `env`, `$ENV | keys`, `env | to_entries`,
+# `[env[]]`, `"\(env)"`, quoted or not. Reading one named member (`env.HOME`,
+# `$ENV.PATH`, `env["HOME"]`, `env[$name]`) stays allowed, as do a field
+# `.env`, a variable `$env`, a string `"env"` and an object key `{env: 1}` or
+# `{env}`. The filter is the first word after the options jq knows, so an
+# option value (`--arg env prod`) is never read as the filter; a filter given
+# with -f, built at run time, or after an option jq does not know is not seen.
+(^|[[:space:];|&(!{`'"\\])([^[:space:];|&()`'"]*/)?(jq|gojq|jaq)['"]?([[:space:]]+(-[nRscrjaSCMe0hV]+|-[nRscrjaSCMe0hV]*L([[:space:]]+('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))+|[^[:space:];|&<>()]+)|--(null-input|raw-input|slurp|compact-output|raw-output0?|join-output|ascii-output|sort-keys|color-output|monochrome-output|tab|unbuffered|stream(-errors)?|seq|exit-status|args|jsonargs|yaml-input|yaml-output)|--(indent|library-path)(=|[[:space:]]+)('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))+|--(arg|argjson|slurpfile|rawfile)[[:space:]]+('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))+[[:space:]]+('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))+|--))*[[:space:]]+(('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))*('[^']*'|"([^"\\]|\\.)*"|[^[:space:];|&<>()'"\\[:alnum:]_$.,{]))?(('((([^'])*[^'[:alnum:]_$.",{[:space:]])|(([^'])*[^',{[:space:]])?[[:space:]]+)?(env|\\?\$ENV)([^'[:alnum:]_.":[[:space:]]([^'])*|[[:space:]]+([^':[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?'|'([^'])*[,{][[:space:]]*(\\?\$ENV([^'[:alnum:]_.":[[:space:]]([^'])*|[[:space:]]+([^':[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?|env([^'[:alnum:]_.":}[[:space:]]([^'])*|[[:space:]]+([^':}[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?)')|("((([^"]|\\.)*([^"\\[:alnum:]_$.",{[:space:]]|\\[^"[:alnum:]_$.",{[:space:]]))|(([^"]|\\.)*([^"\\,{[:space:]]|\\[^",{[:space:]]))?[[:space:]]+)?(env|\\?\$ENV)(([^"\\[:alnum:]_.":[[:space:]]|\\[^"[:alnum:]_.":[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:[:space:]]|\\[^":[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?"|"([^"]|\\.)*[,{][[:space:]]*(\\?\$ENV(([^"\\[:alnum:]_.":[[:space:]]|\\[^"[:alnum:]_.":[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:[:space:]]|\\[^":[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?|env(([^"\\[:alnum:]_.":}[[:space:]]|\\[^"[:alnum:]_.":}[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:}[:space:]]|\\[^":}[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?)")|([^[:space:];|&<>()'"\\[:alnum:]_$.,{])?(env|\\?\$ENV)(([[:space:];|&<>()'"]|$)|[^[:space:];|&<>()'"\\[:alnum:]_.:[]|\.([^[:alpha:]_"[]|$)|\.?\[([^"$]|$)))
+(^|[[:space:];|&(!{`'"\\])([^[:space:];|&()`'"]*/)?gh['"]?[[:space:]]+(('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))+[[:space:]]+)*(--jq(=|[[:space:]]+)|-q[[:space:]]*)(('[^']*'|"([^"\\]|\\.)*"|([^[:space:];|&<>()'"\\]|\\.))*('[^']*'|"([^"\\]|\\.)*"|[^[:space:];|&<>()'"\\[:alnum:]_$.,{]))?(('((([^'])*[^'[:alnum:]_$.",{[:space:]])|(([^'])*[^',{[:space:]])?[[:space:]]+)?(env|\\?\$ENV)([^'[:alnum:]_.":[[:space:]]([^'])*|[[:space:]]+([^':[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?'|'([^'])*[,{][[:space:]]*(\\?\$ENV([^'[:alnum:]_.":[[:space:]]([^'])*|[[:space:]]+([^':[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?|env([^'[:alnum:]_.":}[[:space:]]([^'])*|[[:space:]]+([^':}[:space:]]([^'])*)?|\.([^'[:alpha:]_"[]([^'])*)?|\.?\[([^'"$]([^'])*)?)?)')|("((([^"]|\\.)*([^"\\[:alnum:]_$.",{[:space:]]|\\[^"[:alnum:]_$.",{[:space:]]))|(([^"]|\\.)*([^"\\,{[:space:]]|\\[^",{[:space:]]))?[[:space:]]+)?(env|\\?\$ENV)(([^"\\[:alnum:]_.":[[:space:]]|\\[^"[:alnum:]_.":[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:[:space:]]|\\[^":[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?"|"([^"]|\\.)*[,{][[:space:]]*(\\?\$ENV(([^"\\[:alnum:]_.":[[:space:]]|\\[^"[:alnum:]_.":[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:[:space:]]|\\[^":[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?|env(([^"\\[:alnum:]_.":}[[:space:]]|\\[^"[:alnum:]_.":}[[:space:]])([^"]|\\.)*|[[:space:]]+(([^"\\:}[:space:]]|\\[^":}[:space:]])([^"]|\\.)*)?|\.(([^"\\[:alpha:]_"[]|\\[^"[:alpha:]_"[])([^"]|\\.)*)?|\.?\[(([^"\\"$]|\\[^""$])([^"]|\\.)*)?)?)")|([^[:space:];|&<>()'"\\[:alnum:]_$.,{])?(env|\\?\$ENV)(([[:space:];|&<>()'"]|$)|[^[:space:];|&<>()'"\\[:alnum:]_.:[]|\.([^[:alpha:]_"[]|$)|\.?\[([^"$]|$)))

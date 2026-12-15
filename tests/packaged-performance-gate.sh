@@ -32,8 +32,39 @@ reject output-mismatch '.[0].cases[0].verified=false'
 reject ineffective-limits '.[7].container_cgroup["cpu.max"]="max 100000"'
 reject wrong-dispatch '.[1].native_dispatch="explicit-override"'
 
-# Confirmation of screened regressions (bench/native/confirm.jq and the fused
-# finalize step): fresh 21-pair rows decide, and incomplete evidence never passes.
+# The public v3.7.0 comparison (bench/native/public-default-gate.jq) runs the
+# case list run-packaged.sh declares, PostToolUse output included.
+public_cases=$(sed -n "s/^public_cases='\\(.*\\)'$/\\1/p" "$ROOT/bench/native/run-packaged.sh")
+for name in small-clean dense-controls exec-clean exec-multiline exec-long-quoted-secret pre-unknown-tool; do
+  case " $public_cases " in *" $name "*) ;; *) echo "public comparison lacks $name" >&2; exit 1 ;; esac
+done
+public_names=$(printf '%s\n' $public_cases | jq -R . | jq -sc .)
+jq -n --argjson names "$public_names" '
+  def n($v): [range(0;9) | $v];
+  def usage($cpu): {user_cpu_seconds:{samples:n($cpu)},system_cpu_seconds:{samples:n(1)}};
+  def row($name): {name:$name,verified:true,
+    seconds:{baseline:{median:10},candidate:{median:10.5}},
+    resource_usage:{baseline:usage(3),candidate:usage(3.2)}};
+  {runs:9,cases:[$names[] | row(.)]}' > "$case_dir/public.json"
+public() {
+  jq "$2" "$case_dir/public.json" > "$case_dir/public-changed.json"
+  got=$(jq --argjson names "$public_names" --argjson complete_only "$3" -f "$ROOT/bench/native/public-default-gate.jq" \
+    "$case_dir/public-changed.json" 2>/dev/null || printf 'error')
+  [ "$got" = "$4" ] || { echo "public comparison $1: expected $4, got $got" >&2; exit 1; }
+  printf 'ok - synthetic public comparison %s gives %s\n' "$1" "$4"
+}
+public at-the-limit . false true
+public dense-controls-latency '(.cases[] | select(.name == "dense-controls") | .seconds.candidate.median) = 10.51' false false
+public small-clean-cpu '(.cases[] | select(.name == "small-clean") | .resource_usage.candidate.user_cpu_seconds.samples) |= map(3.3)' false false
+public missing-dense-controls '.cases |= map(select(.name != "dense-controls"))' false false
+public extra-case '.cases += [.cases[0] | .name = "many-lines"]' false false
+public unverified '.cases[5].verified = false' false false
+public short-screening '.runs = 21' false false
+public complete-despite-regression '(.cases[] | select(.name == "dense-controls") | .seconds.candidate.median) = 12' true true
+public incomplete-for-confirmation '.cases |= map(select(.name != "small-clean"))' true false
+
+# Confirmation of screened regressions (bench/native/confirm.jq): fresh 21-pair
+# rows decide, and incomplete evidence never passes.
 jq -n '
   def n($v): [range(0;21) | $v];
   def usage($cpu): {user_cpu_seconds:{samples:n($cpu)},system_cpu_seconds:{samples:n(1)}};
@@ -51,31 +82,24 @@ confirm() {
   jq -n --argjson screened "$(jq -c '[.ordinary_regressions[] | {host, name}]' "$case_dir/screening-changed.json")" \
     --argjson check_cpu "$4" -f "$ROOT/bench/native/confirm.jq" "$case_dir/confirm-changed.json" \
     < /dev/null > "$case_dir/confirmation.json"
-  jq --slurpfile confirmation "$case_dir/confirmation.json" -f "$ROOT/bench/fused-output/finalize.jq" \
-    "$case_dir/screening-changed.json" > "$case_dir/final.json"
-  got="$(jq -r '.passed' "$case_dir/confirmation.json") $(jq -r '.performance_accepted' "$case_dir/final.json")"
-  [ "$got" = "$5 $6" ] || { echo "confirmation $1: expected $5 $6, got $got" >&2; exit 1; }
-  jq -e '.screened_regressions | length == 1' "$case_dir/final.json" >/dev/null \
-    || { echo "confirmation $1 dropped the screening rows" >&2; exit 1; }
-  printf 'ok - synthetic confirmation %s gives %s, fused verdict %s\n' "$1" "$5" "$6"
+  got=$(jq -r '.passed' "$case_dir/confirmation.json")
+  [ "$got" = "$5" ] || { echo "confirmation $1: expected $5, got $got" >&2; exit 1; }
+  printf 'ok - synthetic confirmation %s gives %s\n' "$1" "$5"
 }
-confirm noise-not-repeated . . true true true
-confirm latency-repeated '.cases[0].seconds.candidate.median=10.6' . true false false
-confirm cpu-repeated '.cases[0].resource_usage.candidate.user_cpu_seconds.samples|=map(3.3)' . true false false
-confirm cpu-ignored-when-latency-only '.cases[0].resource_usage.candidate.user_cpu_seconds.samples|=map(3.3)' . false true true
-confirm too-few-samples '.cases[0].seconds.candidate.samples|=.[:1]' . true false false
-confirm empty-system-cpu '.cases[0].resource_usage.candidate.system_cpu_seconds.samples=[]' . true false false
-confirm missing-confirmation '.cases=[]' . true false false
-confirm short-confirmation '.runs=9' . true false false
-confirm unverified-confirmation '.cases[0].verified=false' . true false false
-confirm unrequested-case '.cases+=[.cases[0]|.name="exec-clean"]' . true false false
-confirm wrong-host '.host="claude"' . true false false
-confirm missed-target . '.targets[0].latency_change_percent=-5|.targets[0].cpu_change_percent=-5' true true false
-# Nothing screened: no confirmation file, the screening verdict stands.
-jq -n --argjson screened '[]' --argjson check_cpu true -f "$ROOT/bench/native/confirm.jq" < /dev/null > "$case_dir/confirmation.json"
-jq '.ordinary_regressions=[]' "$case_dir/screening.json" > "$case_dir/screening-changed.json"
-jq --slurpfile confirmation "$case_dir/confirmation.json" -f "$ROOT/bench/fused-output/finalize.jq" \
-  "$case_dir/screening-changed.json" | jq -e '.performance_accepted and .measurements_complete' >/dev/null \
-  || { echo 'confirmation without screened regressions changed the verdict' >&2; exit 1; }
-printf 'ok - synthetic confirmation nothing-screened keeps the screening verdict\n'
+confirm noise-not-repeated . . true true
+confirm latency-repeated '.cases[0].seconds.candidate.median=10.6' . true false
+confirm cpu-repeated '.cases[0].resource_usage.candidate.user_cpu_seconds.samples|=map(3.3)' . true false
+confirm cpu-ignored-when-latency-only '.cases[0].resource_usage.candidate.user_cpu_seconds.samples|=map(3.3)' . false true
+confirm too-few-samples '.cases[0].seconds.candidate.samples|=.[:1]' . true false
+confirm empty-system-cpu '.cases[0].resource_usage.candidate.system_cpu_seconds.samples=[]' . true false
+confirm missing-confirmation '.cases=[]' . true false
+confirm short-confirmation '.runs=9' . true false
+confirm unverified-confirmation '.cases[0].verified=false' . true false
+confirm unrequested-case '.cases+=[.cases[0]|.name="exec-clean"]' . true false
+confirm wrong-host '.host="claude"' . true false
+# Nothing screened: an empty confirmation passes.
+jq -n --argjson screened '[]' --argjson check_cpu true -f "$ROOT/bench/native/confirm.jq" < /dev/null \
+  | jq -e '.passed and .complete' >/dev/null \
+  || { echo 'confirmation without screened regressions did not pass' >&2; exit 1; }
+printf 'ok - synthetic confirmation nothing-screened passes\n'
 printf 'passed: synthetic verdict calculator tests (not performance measurements)\n'

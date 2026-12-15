@@ -3,8 +3,11 @@
 # validation, installation, CLI update, shell setup and version execute for real.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-update-test.XXXXXX")
-CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P)
+# Exit before the cleanup trap exists: an empty CASE_ROOT would make
+# `cd -- ""` resolve to the current directory, which the trap then removes.
+CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-update-test.XXXXXX") || exit 1
+[ -n "$CASE_ROOT" ] || exit 1
+CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P) || exit 1
 trap 'rm -rf "$CASE_ROOT"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -92,6 +95,26 @@ AGENT_GUARD_BIN_DIR="$CASE_ROOT/override" run "$CASE_ROOT/custom bin/agent-guard
 healthy "$CASE_ROOT/override/agent-guard"
 check 'explicit update link-directory override is honored'
 
+# A gitleaks beside the link. A bootstrap run with AGENT_GUARD_BIN_DIR exported
+# reports what the CLI selects in that environment: the deprecated reading as
+# the gitleaks directory, with its notice. update picks the link directory
+# itself, so it passes the gitleaks directory in use and the setup that the new
+# bootstrap runs does not read the link directory as one.
+mkdir -p "$CASE_ROOT/link-gl"
+printf '#!/bin/sh\nexit 0\n' >"$CASE_ROOT/link-gl/gitleaks"
+chmod +x "$CASE_ROOT/link-gl/gitleaks"
+# tests/run.sh exports a gitleaks selection of its own, which wins over it.
+(unset AGENT_GUARD_GITLEAKS_BIN_DIR AGENT_GUARD_GITLEAKS_BIN
+  AGENT_GUARD_BIN_DIR="$CASE_ROOT/link-gl" run sh "$ROOT/bootstrap.sh")
+grep -qF "$CASE_ROOT/link-gl/gitleaks" "$CASE_ROOT/err"
+grep -qF 'AGENT_GUARD_BIN_DIR is deprecated' "$CASE_ROOT/err"
+check 'bootstrap with the link directory exported reports the gitleaks the CLI selects, with the notice'
+# An assignment before a function call can outlive it in sh; unset it here.
+(unset AGENT_GUARD_BIN_DIR AGENT_GUARD_GITLEAKS_BIN_DIR AGENT_GUARD_GITLEAKS_BIN
+  run "$CASE_ROOT/link-gl/agent-guard" update)
+if grep -F -e "$CASE_ROOT/link-gl/gitleaks" -e 'AGENT_GUARD_BIN_DIR is deprecated' "$CASE_ROOT/err"; then exit 1; fi
+check 'update does not make its own link directory the gitleaks directory'
+
 # Formula-owned payloads must not invoke the standalone updater. Shadow curl
 # so these checks prove refusal happens before a download or any install write.
 mkdir -p "$CASE_ROOT/no-curl-bin"
@@ -123,6 +146,7 @@ check 'legacy Homebrew Cellar receipt refuses standalone updater before download
 plugin_root="$CASE_ROOT/plugin-cache/2.0.0"
 mkdir -p "$plugin_root/bin"
 cp "$AGENT_GUARD_HOME/bin/agent-guard" "$plugin_root/bin/agent-guard"
+cp -R "$AGENT_GUARD_HOME/bin/lib" "$plugin_root/bin/lib"
 chmod +x "$plugin_root/bin/agent-guard"
 if PATH="$CASE_ROOT/no-curl-bin:$PATH" "$plugin_root/bin/agent-guard" update >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"; then exit 1; fi
 grep -q 'update is unavailable for plugin installs' "$CASE_ROOT/err"
@@ -202,6 +226,20 @@ tar -C "$CASE_ROOT/invalid-policy" -czf "$CASE_ROOT/download/agent-guard-2.0.0.t
 if AGENT_GUARD_BIN_DIR="$CASE_ROOT/custom bin" sh "$ROOT/bootstrap.sh" >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"; then exit 1; fi
 installed_state_unchanged
 check 'checksum-valid non-regular policy leaves working installation untouched'
+
+# The installation already holds the file, so only a check of the archive
+# itself sees that it is missing.
+mkdir -p "$CASE_ROOT/invalid-lib"
+tar -xzf "$CASE_ROOT/valid.tar.gz" -C "$CASE_ROOT/invalid-lib"
+lib_victim=$(cd "$CASE_ROOT/invalid-lib/bin/lib" && ls | head -n 1)
+rm "$CASE_ROOT/invalid-lib/bin/lib/$lib_victim"
+[ -f "$AGENT_GUARD_HOME/bin/lib/$lib_victim" ]
+tar -C "$CASE_ROOT/invalid-lib" -czf "$CASE_ROOT/download/agent-guard-2.0.0.tar.gz" .
+(cd "$CASE_ROOT/download" && shasum -a 256 agent-guard-2.0.0.tar.gz >agent-guard-2.0.0.tar.gz.sha256)
+if AGENT_GUARD_BIN_DIR="$CASE_ROOT/custom bin" sh "$ROOT/bootstrap.sh" >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"; then exit 1; fi
+grep -Fq "archive has no complete bin/lib/$lib_victim" "$CASE_ROOT/err"
+installed_state_unchanged
+check 'checksum-valid archive missing a bin/lib file the installation has leaves it untouched'
 
 # A valid checksum alone must not authorize an archive to carry links or
 # unknown top-level entries into an existing installation. Both cases are
@@ -306,3 +344,78 @@ for fault in extract commit interrupt interrupt-int link; do
   installed_state_unchanged
   check "transaction $fault failure restores the working install and public link"
 done
+
+# v3.8.2 was the last release with an Intel macOS helper. Only `uname -m` is
+# faked, so a Linux runner proves the notice stays Darwin-only.
+mkdir -p "$CASE_ROOT/arch-bin" "$AGENT_GUARD_HOME/libexec"
+cat >"$CASE_ROOT/arch-bin/uname" <<'STUB'
+#!/bin/sh
+[ "${1:-}" = -m ] && { printf '%s\n' "$QA_UNAME_M"; exit 0; }
+exec /usr/bin/uname "$@"
+STUB
+cat >"$CASE_ROOT/fake-helper" <<'STUB'
+#!/bin/sh
+: >"$QA_HELPER_MARKER"
+cat >/dev/null
+printf '%s\n' '{"stdout":"native","type":"text"}'
+STUB
+chmod +x "$CASE_ROOT/arch-bin/uname" "$CASE_ROOT/fake-helper"
+install_helper() {
+  cp "$CASE_ROOT/fake-helper" "$AGENT_GUARD_HOME/libexec/$1"
+  (cd "$AGENT_GUARD_HOME/libexec" && shasum -a 256 "$1" >"$1.sha256")
+}
+retired_name=agent-guard-redact-x86_64-apple-darwin
+retired="$AGENT_GUARD_HOME/libexec/$retired_name"
+install_helper "$retired_name"
+printf 'keep\n' >"$AGENT_GUARD_HOME/libexec/unrelated-note"
+PATH="$CASE_ROOT/arch-bin:$PATH" QA_UNAME_M=arm64 AGENT_GUARD_BIN_DIR="$CASE_ROOT/custom bin" \
+  run sh "$ROOT/bootstrap.sh"
+[ ! -e "$retired" ]
+[ ! -e "$retired.sha256" ]
+grep -q keep "$AGENT_GUARD_HOME/libexec/unrelated-note"
+if grep -q 'Intel Mac' "$CASE_ROOT/err"; then exit 1; fi
+check 'update drops the retired Intel macOS helper and keeps other libexec files'
+PATH="$CASE_ROOT/arch-bin:$PATH" QA_UNAME_M=x86_64 AGENT_GUARD_BIN_DIR="$CASE_ROOT/custom bin" \
+  run sh "$ROOT/bootstrap.sh"
+if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+  grep -q 'NOTICE: Intel Mac (x86_64) support ended after v3.8.2' "$CASE_ROOT/err"
+  grep -q 'AGENT_GUARD_VERSION=3.8.2 sh' "$CASE_ROOT/err"
+  check 'Intel Mac install shows the end-of-support notice'
+else
+  if grep -q 'Intel Mac' "$CASE_ROOT/err"; then exit 1; fi
+  check 'x86_64 Linux install shows no Intel Mac notice'
+fi
+
+# A leftover Intel helper with a valid checksum must stay unused; the arm64
+# control proves the same fake helper is selected where a target exists. The
+# hook takes the mock scanner only from the personal settings file the shim
+# writes under HOME.
+if [ "$(/usr/bin/uname -s)" = Darwin ]; then
+  export QA_HELPER_MARKER="$CASE_ROOT/helper-ran"
+  hook_payload='{"tool_name":"Read","tool_input":{},"tool_response":{"stdout":"key AGENT_GUARD_TEST_SECRET_0","type":"text"}}'
+  for arch in x86_64 arm64; do
+    case "$arch" in
+      x86_64) install_helper "$retired_name" ;;
+      arm64) install_helper agent-guard-redact-aarch64-apple-darwin ;;
+    esac
+    rm -f "$QA_HELPER_MARKER"
+    printf '%s\n' "$hook_payload" | env PATH="$CASE_ROOT/arch-bin:$PATH" QA_UNAME_M="$arch" \
+      AGENT_GUARD_HOOK_HOST=claude AGENT_GUARD_LOG_MODE=off AGENT_GUARD_RELEASE_CHECK=off \
+      AGENT_GUARD_PII_HOOK_MODE=off AGENT_GUARD_OUTPUT_REDACT=mask \
+      AGENT_GUARD_GITLEAKS_BIN="$ROOT/tests/fixtures/mock-gitleaks" \
+      AG_TEST_CLI="$AGENT_GUARD_HOME/bin/agent-guard" AG_TEST_HOME_ROOT="$CASE_ROOT" \
+      "$ROOT/tests/helpers/agent-guard-personal" hook-post-tool >"$CASE_ROOT/out"
+    case "$arch" in
+      x86_64)
+        [ ! -e "$QA_HELPER_MARKER" ]
+        grep -q REDACTED "$CASE_ROOT/out"
+        if grep -q native "$CASE_ROOT/out"; then exit 1; fi ;;
+      arm64)
+        [ -e "$QA_HELPER_MARKER" ]
+        grep -q native "$CASE_ROOT/out" ;;
+    esac
+  done
+  check 'Intel Mac CLI ignores a leftover Intel helper and redacts with shell/jq'
+else
+  printf 'skip - Intel Mac helper selection needs a Darwin host\n'
+fi

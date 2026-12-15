@@ -7,7 +7,6 @@ scanner=${2:?absolute real scanner required}
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64) target=x86_64-unknown-linux-musl ;;
   Linux:aarch64) target=aarch64-unknown-linux-musl ;;
-  Darwin:x86_64) target=x86_64-apple-darwin ;;
   Darwin:arm64) target=aarch64-apple-darwin ;;
   *) exit 2 ;;
 esac
@@ -20,6 +19,11 @@ helper="$case_dir/payload/libexec/$name"
 cli="$case_dir/payload/bin/agent-guard"
 export AGENT_GUARD_LOG_MODE=off AGENT_GUARD_RELEASE_CHECK=off
 export AGENT_GUARD_GITLEAKS_BIN="$scanner" AGENT_GUARD_PII_HOOK_MODE=off
+# A hook takes the scanner only from the personal settings file; the
+# environment keeps it for a payload from before that file.
+export HOME="$case_dir/home"
+(umask 077 && mkdir -p "$HOME/.config/agent-guard" \
+  && printf 'AGENT_GUARD_GITLEAKS_BIN=%s\n' "$scanner" >"$HOME/.config/agent-guard/settings")
 export AGENT_GUARD_OUTPUT_REDACT=mask
 export NATIVE_UNVERIFIED_MARKER="$case_dir/unverified-executed"
 unset AGENT_GUARD_RUST_CORE_BIN

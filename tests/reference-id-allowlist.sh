@@ -6,15 +6,20 @@ set -u
 # a credential label. Only that shape is exempt. A name ending in `secret` or
 # `secrets` (`secretId`, `secret_ref`) keeps its finding, and so do UUID-shaped
 # real credentials (Vault AppRole and Consul `secret_id`/`SecretID`, vendor
-# keys). Also pins that obvious low-entropy docs placeholders pass while a
-# random 64-hex example token stays blocked.
+# keys). A UUID under an idempotency key name (`Idempotency-Key` header,
+# `idempotency_key` field) is exempt too, in the Bash hook as in files. Also
+# pins that obvious low-entropy docs placeholders pass while a random 64-hex
+# example token stays blocked.
 # Kept out of tests/run.sh: the monolith is already near ShellCheck's memory
 # limit in CI, so each added line there risks the Lint job.
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 GUARD="$ROOT/plugins/agent-guard/bin/agent-guard"
-CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-reference-id.XXXXXX")
-CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P)
+# Exit before the cleanup trap exists: an empty CASE_ROOT would make
+# `cd -- ""` resolve to the current directory, which the trap then removes.
+CASE_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/agent-guard-reference-id.XXXXXX") || exit 1
+[ -n "$CASE_ROOT" ] || exit 1
+CASE_ROOT=$(CDPATH= cd -- "$CASE_ROOT" && pwd -P) || exit 1
 ORIGINAL_PATH=$PATH
 # A host that passes the variable empty means "no real gitleaks": PATH then holds
 # only run.sh's mock, which would turn every must-fail case into a false failure.
@@ -27,7 +32,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 # Scanned directory holds only the fixture; stdout/stderr captures stay outside.
-mkdir -p "$CASE_ROOT/scan" "$CASE_ROOT/work"
+mkdir -p "$CASE_ROOT/scan" "$CASE_ROOT/work" "$CASE_ROOT/clean" "$CASE_ROOT/labels"
 
 if [ -z "$GITLEAKS" ]; then
   printf 'skip - real gitleaks is not installed\n'
@@ -55,14 +60,32 @@ not_ok() {
 
 # $1 expected status, $2 label, $3 file content, $4 `raw` to omit the final LF.
 # The fixture is named $scan_name (a path allowlist keys on the extension).
+# A row expected clean is only written here, in a directory of its own;
+# clean_batch scans them all in one run. A row expected found is scanned alone:
+# the exit status cannot tell one finding from several.
 scan_name=fixture.ts
+clean_rows=0
 scan_case() {
-  rm -f "$CASE_ROOT/scan/"*
-  if [ "${4:-}" = raw ]; then
-    printf '%s' "$3" >"$CASE_ROOT/scan/$scan_name"
+  if [ "$1" -eq 0 ]; then
+    clean_rows=$((clean_rows + 1))
+    scan_dir="$CASE_ROOT/clean/$clean_rows"
+    mkdir "$scan_dir" || exit 1
+    printf '%s\n' "$2" >"$CASE_ROOT/labels/$clean_rows"
   else
-    printf '%s\n' "$3" >"$CASE_ROOT/scan/$scan_name"
+    scan_dir="$CASE_ROOT/scan"
+    rm -f "$scan_dir/"*
   fi
+  if [ "${4:-}" = raw ]; then
+    printf '%s' "$3" >"$scan_dir/$scan_name"
+  else
+    printf '%s\n' "$3" >"$scan_dir/$scan_name"
+  fi
+  # A fixture that was not written would scan as clean.
+  if [ ! -s "$scan_dir/$scan_name" ]; then
+    printf 'not ok - scan-path: %s (the fixture was not written)\n' "$2"
+    exit 1
+  fi
+  [ "$1" -ne 0 ] || return 0
   PATH="$SCAN_PATH" "$GUARD" scan-path "$CASE_ROOT/scan" \
     >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
   scan_status=$?
@@ -70,6 +93,48 @@ scan_case() {
     ok "scan-path: $2"
   else
     not_ok "scan-path: $2 (expected $1, got $scan_status)"
+  fi
+}
+
+# One scan over every row expected clean: it is clean only when each row is.
+# When it is not, each row is scanned alone to name the ones that were found.
+# The last scan adds a row that must be found, so a run that skipped the
+# directory cannot pass as clean.
+clean_batch() {
+  batch_files=$(find "$CASE_ROOT/clean" -type f | wc -l | tr -d ' ')
+  if [ "$batch_files" -ne "$clean_rows" ]; then
+    printf 'not ok - scan-path: %s fixtures for %s rows expected clean\n' "$batch_files" "$clean_rows"
+    exit 1
+  fi
+  PATH="$SCAN_PATH" "$GUARD" scan-path "$CASE_ROOT/clean" \
+    >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+  batch_status=$?
+  if [ "$batch_status" -eq 0 ]; then
+    ok "scan-path: all $clean_rows rows expected clean are clean in one scan"
+  else
+    batch_named=0
+    batch_row=0
+    while [ "$batch_row" -lt "$clean_rows" ]; do
+      batch_row=$((batch_row + 1))
+      PATH="$SCAN_PATH" "$GUARD" scan-path "$CASE_ROOT/clean/$batch_row" \
+        >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+      scan_status=$?
+      [ "$scan_status" -ne 0 ] || continue
+      batch_named=$((batch_named + 1))
+      not_ok "scan-path: $(cat "$CASE_ROOT/labels/$batch_row") (expected 0, got $scan_status)"
+    done
+    [ "$batch_named" -gt 0 ] ||
+      not_ok "scan-path: the rows expected clean are clean alone but not in one scan (got $batch_status)"
+  fi
+  mkdir "$CASE_ROOT/clean/control" || exit 1
+  printf '%s\n' "$1" >"$CASE_ROOT/clean/control/fixture.ts"
+  PATH="$SCAN_PATH" "$GUARD" scan-path "$CASE_ROOT/clean" \
+    >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+  scan_status=$?
+  if [ "$scan_status" -eq 1 ]; then
+    ok "scan-path: the same scan finds a secret-named row added to those rows"
+  else
+    not_ok "scan-path: the same scan finds a secret-named row added to those rows (expected 1, got $scan_status)"
   fi
 }
 
@@ -106,6 +171,25 @@ edit_case() {
     not_ok "Edit hook: $2 (blocked without the Edit content scan message)"
   else
     ok "Edit hook: $2"
+  fi
+}
+
+# $1 expected hook status, $2 label, $3 Bash command.
+# A block must carry the shell command scan message.
+bash_case() {
+  bash_session=$(printf 'reference-id-%s' "$((pass + fail))")
+  jq -nc --arg c "$3" --arg d "$CASE_ROOT/work" --arg s "$bash_session" \
+    '{tool_name:"Bash",tool_input:{command:$c},cwd:$d,session_id:$s}' |
+    PATH="$SCAN_PATH" AGENT_GUARD_HOOK_HOST=claude "$GUARD" hook-pre-tool \
+      >"$CASE_ROOT/out" 2>"$CASE_ROOT/err"
+  bash_status=$?
+  if [ "$bash_status" -ne "$1" ]; then
+    not_ok "Bash hook: $2 (expected $1, got $bash_status)"
+  elif [ "$1" -eq 2 ] &&
+    ! grep -q 'secret-like value detected in shell command' "$CASE_ROOT/err"; then
+    not_ok "Bash hook: $2 (blocked without the shell command scan message)"
+  else
+    ok "Bash hook: $2"
   fi
 }
 
@@ -361,6 +445,76 @@ rule_case heroku-api-key "a UUID under a heroku key id field" \
   "  ${REF_HK}KeyId: \"$REF_ID\","
 rule_case snyk-api-token "a UUID under a snyk token id field" \
   "${REF_SNYK}_${REF_TOK}_id = \"$REF_ID\""
+
+# An Idempotency-Key header carries a client-generated UUID, not a credential.
+# The blocked call: a curl request that creates a session on a test stack.
+REF_IK=Idempotency-Key
+REF_URL=https://test.example.invalid/sessions
+bash_case 0 "a UUID in a single-quoted Idempotency-Key header is allowed" \
+  "curl -sS -X POST -H '$REF_IK: $REF_ID' -H 'Content-Type: application/json' $REF_URL -d '{}'"
+bash_case 0 "a UUID in a double-quoted Idempotency-Key header is allowed" \
+  "curl -sS -X POST -H \"$REF_IK: $REF_ID\" $REF_URL"
+bash_case 0 "a UUID assigned to IDEMPOTENCY_KEY and sent as the header is allowed" \
+  "IDEMPOTENCY_KEY=$REF_ID; curl -sS -H \"$REF_IK: \$IDEMPOTENCY_KEY\" $REF_URL"
+bash_case 0 "an uppercase UUID in an Idempotency-Key header is allowed" \
+  "curl -sS -H '$REF_IK: $REF_UPPER' $REF_URL"
+bash_case 0 "a braced UUID in an Idempotency-Key header is allowed" \
+  "curl -sS -H '$REF_IK: {$REF_ID}' $REF_URL"
+# In a curl command an `X-<word>-Key` header is read by the upstream
+# curl-auth-header rule, which this exemption does not target.
+scan_case 0 "a UUID under an X-Idempotency-Key header outside curl is clean" \
+  "fetch(url, { headers: { 'X-$REF_IK': '$REF_ID' } });"
+bash_case 0 "a UUID under an idempotency_key JSON field in a request body is allowed" \
+  "curl -sS $REF_URL -d '{\"idempotency_key\": \"$REF_ID\"}'"
+# Real-token-shaped values under key names stay blocked, and so does a UUID
+# under a credential name: only idempotency key names are exempt.
+bash_case 2 "a hex token in an X-Api-Key header is blocked" \
+  "curl -sS -H 'X-Api-Key: $REF_HEX64' $REF_URL"
+bash_case 2 "a hex token in an Authorization header is blocked" \
+  "curl -sS -H 'Authorization: Bearer $REF_HEX64' $REF_URL"
+bash_case 2 "a hex token assigned to an API_TOKEN variable is blocked" \
+  "API_TOKEN=$REF_HEX64 curl -sS $REF_URL"
+bash_case 2 "a UUID in an X-Api-Key header is blocked" \
+  "curl -sS -H 'X-Api-Key: $REF_ID' $REF_URL"
+bash_case 2 "a hex token in an Idempotency-Key header is blocked" \
+  "curl -sS -H '$REF_IK: $REF_HEX64' $REF_URL"
+bash_case 2 "a UUID with more characters in an Idempotency-Key header is blocked" \
+  "curl -sS -H '$REF_IK: $REF_ID$REF_HEX' $REF_URL"
+bash_case 2 "a header word joined to more text after the UUID is blocked" \
+  "curl -sS -H '$REF_IK: $REF_ID'$REF_HEX $REF_URL"
+bash_case 2 "an API key header beside an Idempotency-Key header is blocked" \
+  "curl -sS -H '$REF_IK: $REF_ID' -H 'X-Api-Key: $REF_HEX64' $REF_URL"
+
+scan_case 0 "a UUID under an idempotency_key JSON field is clean" \
+  "  \"idempotency_key\": \"$REF_ID\","
+scan_case 0 "a UUID under an idempotencyKey field is clean" \
+  "  idempotencyKey: '$REF_ID',"
+scan_case 0 "a UUID under an Idempotency-Key header in an object literal is clean" \
+  "const headers = { '$REF_IK': '$REF_ID' };"
+scan_case 0 "a backtick-quoted UUID under an idempotency.key property is clean" \
+  "  idempotency.key = \`$REF_ID\`;"
+scan_case 0 "an unquoted UUID under IDEMPOTENCY_KEY at the end of the file is clean" \
+  "IDEMPOTENCY_KEY=$REF_ID" raw
+scan_case 0 "a header line list with a comma after the header word is clean" \
+  "  [\"$REF_IK: $REF_ID\", \"Accept: */*\"]"
+scan_case 1 "a UUID under an idempotency_secret_key field is still found" \
+  "  idempotency_${REF_SEC}_key: \"$REF_ID\","
+scan_case 1 "a UUID under an idempotency key name after a credential word is still found" \
+  "api_key idempotency_key: $REF_ID"
+scan_case 1 "an unquoted UUID under IDEMPOTENCY_KEY followed by an escaped n is still found" \
+  "IDEMPOTENCY_KEY=$REF_ID\\nZ"
+scan_case 1 "a shell-assigned quoted UUID under IDEMPOTENCY_KEY joined to a comma is still found" \
+  "IDEMPOTENCY_KEY=\"$REF_ID\",Z"
+scan_case 1 "a quoted UUID under an idempotency key joined to a lone carriage return is still found" \
+  "IDEMPOTENCY_KEY=\"$REF_ID\"$(printf '\r')Z"
+rule_case agent-guard-idempotency-key-concatenation "a quoted UUID under IDEMPOTENCY_KEY joined to more text" \
+  "IDEMPOTENCY_KEY=\"$REF_ID\"Z"
+rule_case agent-guard-idempotency-key-concatenation "a header word joined to more text after the UUID" \
+  "curl -H '$REF_IK: $REF_ID'Z $REF_URL"
+rule_case heroku-api-key "a UUID under a heroku idempotency key name" \
+  "  ${REF_HK}_idempotency_key: \"$REF_ID\","
+
+clean_batch "  ${REF_SEC}Id: \"$REF_ID\","
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

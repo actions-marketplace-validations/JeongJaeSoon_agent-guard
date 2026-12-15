@@ -11,9 +11,10 @@ run_codex=0
 run_claude=0
 run_marketplace=0
 run_archive=0
+run_disclosures=0
 
 usage() {
-  printf 'usage: %s [--all|--codex|--claude|--marketplace|--archive]\n' "$0" >&2
+  printf 'usage: %s [--all|--codex|--claude|--marketplace|--archive|--disclosures]\n' "$0" >&2
 }
 
 ok() {
@@ -64,7 +65,29 @@ validate_hook_commands() {
     return
   fi
 
+  # Codex lists a hook without statusMessage as "Unnamed hook" in /hooks.
+  if jq -e '[.hooks[][] | .hooks[]? | .statusMessage] as $names
+            | ($names | length) > 0
+              and all($names[]; type == "string" and startswith("agent-guard: "))
+              and ($names | unique | length) == ($names | length)' "$manifest" >/dev/null; then
+    ok "$host hooks each declare a distinct agent-guard statusMessage"
+  else
+    fail "$host hooks each declare a distinct agent-guard statusMessage"
+  fi
+
   while IFS= read -r command; do
+    # One short reviewable line that hands the host-selected root to the
+    # shipped launcher; the resolver and policy live in hooks/launch.sh.
+    case "$command" in
+      *'exec sh "$q/hooks/launch.sh" '*' "$r";'*)
+        ok "$host hook command delegates to hooks/launch.sh" ;;
+      *) fail "$host hook command delegates to hooks/launch.sh" ;;
+    esac
+    if [ "$(printf '%s' "$command" | wc -c | tr -d ' ')" -le 600 ]; then
+      ok "$host hook command stays within 600 bytes"
+    else
+      fail "$host hook command stays within 600 bytes"
+    fi
     case "$required" in
       PLUGIN_ROOT)
         if contains_shell_variable_reference "$command" PLUGIN_ROOT; then
@@ -97,6 +120,24 @@ validate_hook_commands() {
         ;;
     esac
   done <"$command_list"
+}
+
+# Both hosts' manifest commands exec this launcher, so it must ship as a plain
+# file the host's `sh` can parse. A symlink could point outside the plugin
+# payload that Codex hashes for trust.
+validate_hook_launcher() {
+  launcher="$PLUGIN_ROOT/hooks/launch.sh"
+  if [ -f "$launcher" ] && [ ! -L "$launcher" ]; then
+    ok "$1 hook launcher hooks/launch.sh is a regular file"
+  else
+    fail "$1 hook launcher hooks/launch.sh is a regular file"
+    return
+  fi
+  if sh -n "$launcher"; then
+    ok "$1 hook launcher passes sh -n"
+  else
+    fail "$1 hook launcher passes sh -n"
+  fi
 }
 
 validate_archive_contains() {
@@ -206,6 +247,16 @@ validate_versions() {
   codex_version=$(jq -r '.version // ""' "$PLUGIN_ROOT/.codex-plugin/plugin.json")
   marketplace_version=$(jq -r '.plugins[] | select(.name == "agent-guard") | .version // ""' "$ROOT/.claude-plugin/marketplace.json")
   managed_claude_ref=$(jq -r '.extraKnownMarketplaces["agent-guard"].source.ref // ""' "$ROOT/deployment/claude-managed-settings.example.json")
+  lib_versions_ok=yes
+  for lib_file in "$PLUGIN_ROOT"/bin/lib/*.sh; do
+    [ -e "$lib_file" ] || continue
+    [ "$(sed -n 's/^AG_LIB_VERSION=//p' "$lib_file")" = "$cli_version" ] || lib_versions_ok=no
+  done
+  if [ -n "$cli_version" ] && [ "$lib_versions_ok" = yes ]; then
+    ok "bin/lib files name the CLI version ($cli_version)"
+  else
+    fail "bin/lib files name the CLI version ($cli_version)"
+  fi
 
   if printf '%s\n' "$cli_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
     ok "Agent Guard CLI version is plain semver"
@@ -236,6 +287,7 @@ validate_codex() {
   fi
 
   validate_hook_commands "$PLUGIN_ROOT/hooks.json" "Codex" "PLUGIN_ROOT"
+  validate_hook_launcher Codex
 }
 
 validate_claude() {
@@ -249,6 +301,7 @@ validate_claude() {
     fail "Claude manifest uses the additive default skills directory"
   fi
   validate_hook_commands "$PLUGIN_ROOT/hooks/hooks.json" "Claude" "CLAUDE_PLUGIN_ROOT"
+  validate_hook_launcher Claude
 
   command_count=0
   for command_file in "$PLUGIN_ROOT"/commands/*.md; do
@@ -273,16 +326,23 @@ validate_marketplace() {
   require_json "$ROOT/.claude-plugin/marketplace.json"
   validate_versions
 
-  if jq -e '.plugins[] | select(.name == "agent-guard" and .source.path == "./plugins/agent-guard")' "$ROOT/.agents/plugins/marketplace.json" >/dev/null; then
-    ok "Codex marketplace points to ./plugins/agent-guard"
+  # Both catalogs fetch the plugin from the release tag, the commit beside
+  # main that adds the hook core; main itself holds no binary.
+  cli_version=$(sed -n 's/^VERSION=//p' "$PLUGIN_ROOT/bin/agent-guard")
+  if jq -e --arg ref "v$cli_version" '.plugins[] | select(.name == "agent-guard") | .source
+      == {source: "git-subdir", url: "https://github.com/JeongJaeSoon/agent-guard.git", path: "./plugins/agent-guard", ref: $ref}' \
+      "$ROOT/.agents/plugins/marketplace.json" >/dev/null; then
+    ok "Codex marketplace fetches ./plugins/agent-guard from tag v$cli_version"
   else
-    fail "Codex marketplace points to ./plugins/agent-guard"
+    fail "Codex marketplace fetches ./plugins/agent-guard from tag v$cli_version"
   fi
 
-  if jq -e '.plugins[] | select(.name == "agent-guard" and .source == "./plugins/agent-guard")' "$ROOT/.claude-plugin/marketplace.json" >/dev/null; then
-    ok "Claude marketplace points to ./plugins/agent-guard"
+  if jq -e --arg ref "v$cli_version" '.plugins[] | select(.name == "agent-guard") | .source
+      == {source: "git-subdir", url: "https://github.com/JeongJaeSoon/agent-guard.git", path: "plugins/agent-guard", ref: $ref}' \
+      "$ROOT/.claude-plugin/marketplace.json" >/dev/null; then
+    ok "Claude marketplace fetches plugins/agent-guard from tag v$cli_version"
   else
-    fail "Claude marketplace points to ./plugins/agent-guard"
+    fail "Claude marketplace fetches plugins/agent-guard from tag v$cli_version"
   fi
 }
 
@@ -290,11 +350,12 @@ validate_marketplace() {
 # disclosures: GitHub reads the root ones, the plugin ships its own so a
 # standalone install is self-contained. They must stay byte-identical — an edit
 # to one and not the other publishes two different policies under one name.
-# SECURITY.md is deliberately NOT in this list: the plugin copy uses absolute
-# GitHub URLs because its relative README anchors do not resolve once the plugin
-# is installed outside the repo.
+# Links in them must be absolute, since the plugin copy is installed outside
+# the repo.
+SHARED_DISCLOSURES='LICENSE PRIVACY.md SECURITY.md SUPPORT.md THIRD_PARTY_NOTICES.md'
+
 validate_shared_disclosures() {
-  for doc in LICENSE PRIVACY.md SUPPORT.md THIRD_PARTY_NOTICES.md; do
+  for doc in $SHARED_DISCLOSURES; do
     if cmp -s "$ROOT/$doc" "$PLUGIN_ROOT/$doc"; then
       ok "$doc is identical at the repo root and in the plugin"
     else
@@ -315,12 +376,11 @@ validate_archive() {
   validate_archive_contains "$archive" ".claude-plugin/plugin.json"
   validate_archive_contains "$archive" "hooks.json"
   validate_archive_contains "$archive" "hooks/hooks.json"
+  validate_archive_contains "$archive" "hooks/launch.sh"
   validate_archive_contains "$archive" "README.md"
-  validate_archive_contains "$archive" "LICENSE"
-  validate_archive_contains "$archive" "PRIVACY.md"
-  validate_archive_contains "$archive" "SECURITY.md"
-  validate_archive_contains "$archive" "SUPPORT.md"
-  validate_archive_contains "$archive" "THIRD_PARTY_NOTICES.md"
+  for doc in $SHARED_DISCLOSURES; do
+    validate_archive_contains "$archive" "$doc"
+  done
   validate_archive_contains "$archive" "codex-skills/setup-agent-guard/SKILL.md"
   validate_archive_contains "$archive" "codex-skills/setup-agent-guard/agents/openai.yaml"
   validate_archive_contains "$archive" "codex-skills/setup-shell/SKILL.md"
@@ -363,6 +423,7 @@ for mode in "$@"; do
     --claude) run_claude=1 ;;
     --marketplace) run_marketplace=1 ;;
     --archive) run_archive=1 ;;
+    --disclosures) run_disclosures=1 ;;
     -h|--help)
       usage
       exit 0
@@ -378,6 +439,7 @@ done
 [ "$run_claude" -eq 1 ] && validate_claude
 [ "$run_marketplace" -eq 1 ] && validate_marketplace
 [ "$run_archive" -eq 1 ] && validate_archive
+[ "$run_disclosures" -eq 1 ] && [ "$run_archive" -eq 0 ] && validate_shared_disclosures
 
 if [ "$failures" -eq 0 ]; then
   printf 'plugin layout validation passed\n'
